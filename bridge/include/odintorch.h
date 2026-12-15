@@ -1,0 +1,150 @@
+/*
+ * OdinTORCH C ABI.
+ *
+ * This is a small, hand-written C surface over the LibTorch C++ API.
+ * LibTorch does not ship a stable C tensor ABI, so this header is the
+ * compatibility boundary. All functions are thread-safe with respect to
+ * LibTorch, but they share LibTorch's normal tensor rules. The last-error
+ * string is thread-local.
+ *
+ * Memory ownership:
+ *   - Every non-NULL ot_tensor* is owned by the caller.
+ *   - Release it with ot_tensor_free().
+ *   - Operations do not consume their inputs. Results are new handles, even
+ *     when LibTorch shares storage internally (for example reshape and views).
+ *
+ * Error convention:
+ *   - Tensor-returning functions return NULL on error.
+ *   - Query functions return -1 where a negative value is impossible on error.
+ *   - Predicate functions return false on error.
+ *   - After an error, ot_last_error() returns a non-NULL message. It is valid
+ *     until the next OdinTORCH call on the same thread.
+ *   - ot_tensor_grad() returns NULL with an empty error when the tensor has no
+ *     leaf gradient. Check ot_tensor_has_grad() first if the distinction matters.
+ */
+#ifndef ODINTORCH_H
+#define ODINTORCH_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ODINTORCH_ABI_VERSION 1u
+
+/* Opaque tensor wrapper around one torch::Tensor. */
+typedef struct ot_tensor ot_tensor;
+
+enum ot_dtype {
+  OT_DTYPE_F32 = 0,
+  OT_DTYPE_F64 = 1,
+  OT_DTYPE_I64 = 2,
+  OT_DTYPE_I32 = 3
+};
+
+enum ot_device_kind {
+  OT_DEVICE_CPU = 0,
+  OT_DEVICE_CUDA = 1,
+  OT_DEVICE_ROCM = 2
+};
+
+/* Diagnostics. */
+uint32_t ot_abi_version(void);
+const char *ot_libtorch_version(void);
+const char *ot_last_error(void);
+void ot_clear_error(void);
+
+/* Backend queries. GPU backends are disabled in the CPU-only baseline. */
+bool ot_device_available(int32_t kind);
+int32_t ot_device_count(int32_t kind);
+
+/* Tensor creation. Shapes are row-major, C-contiguous logical shapes. */
+ot_tensor *ot_tensor_zeros(const int64_t *shape, size_t rank, int32_t dtype,
+                           int32_t device_kind, int32_t device_index,
+                           bool requires_grad);
+ot_tensor *ot_tensor_ones(const int64_t *shape, size_t rank, int32_t dtype,
+                          int32_t device_kind, int32_t device_index,
+                          bool requires_grad);
+ot_tensor *ot_tensor_full(const int64_t *shape, size_t rank, double value,
+                          int32_t dtype, int32_t device_kind,
+                          int32_t device_index, bool requires_grad);
+ot_tensor *ot_tensor_eye(int64_t n, int32_t dtype, int32_t device_kind,
+                         int32_t device_index);
+ot_tensor *ot_tensor_arange(double start, double end, double step,
+                            int32_t dtype, int32_t device_kind,
+                            int32_t device_index);
+ot_tensor *ot_tensor_from_f32(const float *data, const int64_t *shape,
+                              size_t rank, int32_t dtype, int32_t device_kind,
+                              int32_t device_index, bool requires_grad);
+ot_tensor *ot_tensor_from_f64(const double *data, const int64_t *shape,
+                              size_t rank, int32_t dtype, int32_t device_kind,
+                              int32_t device_index, bool requires_grad);
+ot_tensor *ot_tensor_from_i64(const int64_t *data, const int64_t *shape,
+                              size_t rank, int32_t dtype, int32_t device_kind,
+                              int32_t device_index, bool requires_grad);
+
+/* Metadata. */
+int32_t ot_tensor_rank(const ot_tensor *t);
+int64_t ot_tensor_numel(const ot_tensor *t);
+int64_t ot_tensor_dim(const ot_tensor *t, size_t dim);
+int32_t ot_tensor_dtype(const ot_tensor *t);
+int32_t ot_tensor_device_kind(const ot_tensor *t);
+int32_t ot_tensor_device_index(const ot_tensor *t);
+int32_t ot_tensor_requires_grad(const ot_tensor *t);
+int32_t ot_tensor_is_leaf(const ot_tensor *t);
+int32_t ot_tensor_is_contiguous(const ot_tensor *t);
+
+/* Explicit data movement and scalar access. No zero-copy promise is made. */
+bool ot_tensor_item_f64(const ot_tensor *t, double *out);
+bool ot_tensor_item_i64(const ot_tensor *t, int64_t *out);
+bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes);
+void ot_tensor_free(ot_tensor *t);
+
+/* Shape, layout and device operations. */
+ot_tensor *ot_tensor_clone(const ot_tensor *t);
+ot_tensor *ot_tensor_detach(const ot_tensor *t);
+ot_tensor *ot_tensor_reshape(const ot_tensor *t, const int64_t *shape,
+                             size_t rank);
+ot_tensor *ot_tensor_transpose(const ot_tensor *t, int64_t dim0, int64_t dim1);
+ot_tensor *ot_tensor_contiguous(const ot_tensor *t);
+ot_tensor *ot_tensor_to_dtype(const ot_tensor *t, int32_t dtype);
+ot_tensor *ot_tensor_to_device(const ot_tensor *t, int32_t device_kind,
+                               int32_t device_index);
+
+/* Elementwise and matrix mathematics. Operands are never modified. */
+ot_tensor *ot_tensor_add(const ot_tensor *a, const ot_tensor *b);
+ot_tensor *ot_tensor_sub(const ot_tensor *a, const ot_tensor *b);
+ot_tensor *ot_tensor_mul(const ot_tensor *a, const ot_tensor *b);
+ot_tensor *ot_tensor_div(const ot_tensor *a, const ot_tensor *b);
+ot_tensor *ot_tensor_matmul(const ot_tensor *a, const ot_tensor *b);
+ot_tensor *ot_tensor_add_scalar(const ot_tensor *a, double value);
+ot_tensor *ot_tensor_sub_scalar(const ot_tensor *a, double value);
+ot_tensor *ot_tensor_mul_scalar(const ot_tensor *a, double value);
+ot_tensor *ot_tensor_div_scalar(const ot_tensor *a, double value);
+ot_tensor *ot_tensor_pow_scalar(const ot_tensor *a, double exponent);
+ot_tensor *ot_tensor_neg(const ot_tensor *a);
+ot_tensor *ot_tensor_abs(const ot_tensor *a);
+ot_tensor *ot_tensor_exp(const ot_tensor *a);
+ot_tensor *ot_tensor_log(const ot_tensor *a);
+ot_tensor *ot_tensor_sqrt(const ot_tensor *a);
+ot_tensor *ot_tensor_sin(const ot_tensor *a);
+ot_tensor *ot_tensor_cos(const ot_tensor *a);
+ot_tensor *ot_tensor_sum_all(const ot_tensor *a);
+ot_tensor *ot_tensor_sum_dim(const ot_tensor *a, int64_t dim, bool keepdim);
+ot_tensor *ot_tensor_mean_all(const ot_tensor *a);
+
+/* Autograd. Gradients are accumulated into leaves by ot_tensor_backward(). */
+bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad);
+bool ot_tensor_backward(ot_tensor *t, const ot_tensor *gradient);
+bool ot_tensor_zero_grad(ot_tensor *t);
+int32_t ot_tensor_has_grad(const ot_tensor *t);
+ot_tensor *ot_tensor_grad(const ot_tensor *t);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ODINTORCH_H */
