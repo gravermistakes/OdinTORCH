@@ -4,6 +4,37 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — Baseline bug fixes and test coverage expansion
+
+### Environment used
+
+- Debian GNU/Linux 12 (bookworm), x86_64, no GPU attached.
+- LibTorch **2.7.1+cpu**, cxx11 ABI (`libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip`).
+- PyTorch **2.7.1+cpu** (Python 3.11 virtual environment).
+- Odin **dev-2026-12**, Futhark **0.30.1**, GCC **12.2.0**, Clang **14.0**, CMake **3.25.1**.
+
+### Changes made
+
+- `bridge/src/odintorch.cpp`: removed `ot_clear_error()` from `ot_tensor_free`
+  so freeing handles during error cleanup preserves `ot_last_error()`.
+- `tests/odin/main.odin`, `README.md`: bound and destroyed intermediate
+  `mul_scalar`/`mul` tensor handles to eliminate handle leaks.
+- `bridge/tests/smoke.c`: added a check that `ot_tensor_free` preserves a
+  pending `ot_last_error()`.
+- `tests/odin/main.odin`, `tests/python/check_reference.py`: added numerical
+  and semantic coverage for `sub_scalar`/`div_scalar` (`scalar_sub_div`),
+  `sum_dim` with negative `dim` and `keepdim=true` (`sum_dim_keepdim`), `I32`
+  conversion and `to_i32_slice` (`cast_i32`), `futhark.saxpy_tensor`, and empty
+  (`n == 0`) Futhark slice and tensor inputs.
+
+### Verified test results (2026-12-16)
+
+Run: `./scripts/test.sh` (exit status 0).
+
+- **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+- **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+- **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 25 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+
 ## 2026-12-15 — CPU baseline established
 
 ### Environment used

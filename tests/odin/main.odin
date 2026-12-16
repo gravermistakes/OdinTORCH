@@ -264,12 +264,35 @@ test_numerical_cases :: proc() {
 	torch.destroy(&small)
 	torch.destroy(&casted)
 
+	scalar_base := torch.from_slice_f64([]f64{10.0, 20.0, 30.0}, []i64{3})
+	subbed := torch.sub_scalar(scalar_base, 4.0)
+	divved := torch.div_scalar(subbed, 2.0)
+	emit_result("scalar_sub_div", divved)
+	torch.destroy(&scalar_base)
+	torch.destroy(&subbed)
+	torch.destroy(&divved)
+
+	grid2_flat := torch.arange(1.0, 7.0, 1.0, .F64)
+	grid2 := torch.reshape(grid2_flat, []i64{2, 3})
+	sum_dim_kd := torch.sum_dim(grid2, -1, true)
+	emit_result("sum_dim_keepdim", sum_dim_kd)
+	torch.destroy(&grid2_flat)
+	torch.destroy(&grid2)
+	torch.destroy(&sum_dim_kd)
+
 	integers := torch.from_slice_i64([]i64{1, 2, 3, 4, 5, 6}, []i64{2, 3})
 	int_sum := torch.sum_all(integers)
 	check(torch.dtype(int_sum) == .I64, "sum of I64 stays I64")
 	emit_result("int_sum", int_sum)
+	i32_tensor := torch.to_dtype(integers, .I32)
+	check(torch.dtype(i32_tensor) == .I32, "to_dtype I32")
+	i32_data := torch.to_i32_slice(i32_tensor)
+	defer delete(i32_data)
+	check(len(i32_data) == 6 && i32_data[0] == 1 && i32_data[5] == 6, "to_i32_slice values")
+	emit_result("cast_i32", i32_tensor)
 	torch.destroy(&integers)
 	torch.destroy(&int_sum)
+	torch.destroy(&i32_tensor)
 }
 
 test_autograd_scalar :: proc() {
@@ -353,9 +376,11 @@ test_autograd_vector_jacobian :: proc() {
 test_autograd_accumulation :: proc() {
 	x := torch.from_slice_f64([]f64{1.0, 2.0}, []i64{2}, .F64, true)
 
-	loss1 := torch.sum_all(torch.mul_scalar(x, 2.0))
+	scaled1 := torch.mul_scalar(x, 2.0)
+	loss1 := torch.sum_all(scaled1)
 	torch.backward(loss1)
-	loss2 := torch.sum_all(torch.mul_scalar(x, 3.0))
+	scaled2 := torch.mul_scalar(x, 3.0)
+	loss2 := torch.sum_all(scaled2)
 	torch.backward(loss2)
 
 	check(torch.has_grad(x), "x has accumulated gradient")
@@ -372,7 +397,9 @@ test_autograd_accumulation :: proc() {
 	emit_result("ag4_zeroed", zeroed)
 
 	torch.destroy(&x)
+	torch.destroy(&scaled1)
 	torch.destroy(&loss1)
+	torch.destroy(&scaled2)
 	torch.destroy(&loss2)
 	torch.destroy(&gx)
 	torch.destroy(&zeroed)
@@ -410,9 +437,33 @@ test_futhark :: proc() {
 		check(value == 9.0, "Futhark vector_add_tensor semantic value")
 	}
 	emit_result("futhark_vector_add_tensor", tensor_sum)
+
+	tensor_saxpy := futhark.saxpy_tensor(&ctx, 2.5, ta, tb)
+	emit_result("futhark_saxpy_tensor", tensor_saxpy)
+
+	empty_slice := []f32{}
+	empty_add := futhark.vector_add(&ctx, empty_slice, empty_slice)
+	defer delete(empty_add)
+	check(len(empty_add) == 0, "Futhark empty vector_add")
+	empty_saxpy := futhark.saxpy(&ctx, 2.5, empty_slice, empty_slice)
+	defer delete(empty_saxpy)
+	check(len(empty_saxpy) == 0, "Futhark empty saxpy")
+
+	empty_ta := torch.zeros([]i64{0}, .F32)
+	empty_tb := torch.zeros([]i64{0}, .F32)
+	empty_t_add := futhark.vector_add_tensor(&ctx, empty_ta, empty_tb)
+	check(torch.numel(empty_t_add) == 0, "Futhark empty vector_add_tensor")
+	empty_t_saxpy := futhark.saxpy_tensor(&ctx, 2.5, empty_ta, empty_tb)
+	check(torch.numel(empty_t_saxpy) == 0, "Futhark empty saxpy_tensor")
+
 	torch.destroy(&ta)
 	torch.destroy(&tb)
 	torch.destroy(&tensor_sum)
+	torch.destroy(&tensor_saxpy)
+	torch.destroy(&empty_ta)
+	torch.destroy(&empty_tb)
+	torch.destroy(&empty_t_add)
+	torch.destroy(&empty_t_saxpy)
 }
 
 main :: proc() {

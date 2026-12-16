@@ -49,7 +49,10 @@ def reference_cases():
     cases["sum_dim"] = grid.sum(dim=1)
 
     cases["cast_f64"] = f32([1.5, -2.25, 3.0], (3,)).to(torch.float64)
+    cases["scalar_sub_div"] = (f64([10.0, 20.0, 30.0], (3,)) - 4.0) / 2.0
+    cases["sum_dim_keepdim"] = grid.sum(dim=-1, keepdim=True)
     cases["int_sum"] = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64).reshape(2, 3).sum()
+    cases["cast_i32"] = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64).reshape(2, 3).to(torch.int32)
 
     x = f64([2.0, -3.0, 0.5], (3,)).requires_grad_(True)
     y = f64([1.5, 4.0, -2.0], (3,)).requires_grad_(True)
@@ -86,6 +89,7 @@ def reference_cases():
     cases["futhark_vector_add"] = fa + fb
     cases["futhark_saxpy"] = 2.5 * fa + fb
     cases["futhark_vector_add_tensor"] = fa + fb
+    cases["futhark_saxpy_tensor"] = 2.5 * fa + fb
 
     return {name: value.detach().cpu() for name, value in cases.items()}
 

@@ -535,8 +535,8 @@ bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes) {
 }
 
 void ot_tensor_free(ot_tensor *t) {
-  OT_BEGIN
-  delete t;
+  try {
+    delete t;
   OT_END_VOID()
 }
 

@@ -55,11 +55,14 @@ int main(void) {
     check_close(copied[i], values[i], 0.0, "copied value");
   }
 
-  /* Small error path: an undersized copy buffer must fail cleanly. */
+  /* Small error path: an undersized copy buffer must fail cleanly, and
+     ot_tensor_free must preserve the pending error during cleanup. */
   double too_small[1] = {0};
   CHECK(!ot_tensor_copy_data(x, too_small, sizeof(too_small)),
         "copy_data rejects a short buffer");
   CHECK(ot_last_error() != NULL, "copy_data sets last error");
+  ot_tensor_free(NULL);
+  CHECK(ot_last_error() != NULL, "ot_tensor_free preserves last error");
 
   /* Autograd: y = sum((x * x) * 2.0), dy/dx = 4*x. */
   const int64_t *scalar_shape = NULL;

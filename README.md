@@ -98,7 +98,8 @@ import "odintorch:torch"
 
 main :: proc() {
     x := torch.from_slice_f64([]f64{1, 2, 3, 4}, []i64{2, 2}, .F64, true)
-    loss := torch.sum_all(torch.mul(x, x))
+    sq := torch.mul(x, x)
+    loss := torch.sum_all(sq)
     torch.backward(loss)
 
     grad, ok := torch.grad(x)
@@ -112,6 +113,7 @@ main :: proc() {
 
     torch.destroy(&grad)
     torch.destroy(&loss)
+    torch.destroy(&sq)
     torch.destroy(&x)
 }
 ```
