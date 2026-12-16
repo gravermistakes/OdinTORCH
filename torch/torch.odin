@@ -208,6 +208,26 @@ from_slice_i64 :: proc(data: []i64, shape: []i64, dtype := DType.I64, requires_g
 	))
 }
 
+from_slice_i32 :: proc(data: []i32, shape: []i64, dtype := DType.I32, requires_grad := false, device := Device{}) -> Tensor {
+	count := checked_numel(shape)
+	if i64(len(data)) < count {
+		panic("OdinTORCH: data slice is shorter than the shape requires")
+	}
+	ptr: [^]i32 = nil
+	if count > 0 {
+		ptr = raw_data(data)
+	}
+	return wrap(ot_tensor_from_i32(
+		ptr,
+		shape_ptr(shape),
+		c.size_t(len(shape)),
+		i32(dtype),
+		i32(device.kind),
+		device.index,
+		requires_grad,
+	))
+}
+
 // Metadata -------------------------------------------------------------------
 
 rank :: proc(t: Tensor) -> i32 {
@@ -397,6 +417,14 @@ to_device :: proc(t: Tensor, target := Device{}) -> Tensor {
 	return wrap(ot_tensor_to_device(handle_of(t), i32(target.kind), target.index))
 }
 
+slice :: proc(t: Tensor, dim, start, end: i64, step: i64 = 1) -> Tensor {
+	return wrap(ot_tensor_slice(handle_of(t), dim, start, end, step))
+}
+
+index_select :: proc(t: Tensor, dim: i64, index: Tensor) -> Tensor {
+	return wrap(ot_tensor_index_select(handle_of(t), dim, handle_of(index)))
+}
+
 // Mathematics ----------------------------------------------------------------
 
 add :: proc(a, b: Tensor) -> Tensor {
@@ -477,6 +505,22 @@ sum_dim :: proc(a: Tensor, dim: i64, keepdim := false) -> Tensor {
 
 mean_all :: proc(a: Tensor) -> Tensor {
 	return wrap(ot_tensor_mean_all(handle_of(a)))
+}
+
+mean_dim :: proc(a: Tensor, dim: i64, keepdim := false) -> Tensor {
+	return wrap(ot_tensor_mean_dim(handle_of(a), dim, keepdim))
+}
+
+min_all :: proc(a: Tensor) -> Tensor {
+	return wrap(ot_tensor_min_all(handle_of(a)))
+}
+
+max_all :: proc(a: Tensor) -> Tensor {
+	return wrap(ot_tensor_max_all(handle_of(a)))
+}
+
+argmax :: proc(a: Tensor, dim: i64, keepdim := false) -> Tensor {
+	return wrap(ot_tensor_argmax(handle_of(a), dim, keepdim))
 }
 
 // Autograd -------------------------------------------------------------------

@@ -53,6 +53,15 @@ def reference_cases():
     cases["sum_dim_keepdim"] = grid.sum(dim=-1, keepdim=True)
     cases["int_sum"] = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64).reshape(2, 3).sum()
     cases["cast_i32"] = torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int64).reshape(2, 3).to(torch.int32)
+    cases["from_i32"] = torch.tensor([10, -20, 30, 40], dtype=torch.int32).reshape(2, 2)
+
+    r = f64([3.0, 1.0, 5.0, 2.0, 6.0, 4.0], (2, 3))
+    cases["min_all"] = r.min()
+    cases["max_all"] = r.max()
+    cases["mean_dim"] = r.mean(dim=0)
+    cases["argmax_dim1"] = r.argmax(dim=1, keepdim=True)
+    cases["slice_step2"] = r[:, 0:3:2]
+    cases["index_select_cols"] = r.index_select(1, torch.tensor([2, 0], dtype=torch.int64))
 
     x = f64([2.0, -3.0, 0.5], (3,)).requires_grad_(True)
     y = f64([1.5, 4.0, -2.0], (3,)).requires_grad_(True)

@@ -25,6 +25,7 @@ foreign odintorch {
 	ot_tensor_from_f32 :: proc(data: [^]f32, shape: [^]i64, rank: c.size_t, dtype: i32, device_kind: i32, device_index: i32, requires_grad: bool) -> ^OT_Tensor ---
 	ot_tensor_from_f64 :: proc(data: [^]f64, shape: [^]i64, rank: c.size_t, dtype: i32, device_kind: i32, device_index: i32, requires_grad: bool) -> ^OT_Tensor ---
 	ot_tensor_from_i64 :: proc(data: [^]i64, shape: [^]i64, rank: c.size_t, dtype: i32, device_kind: i32, device_index: i32, requires_grad: bool) -> ^OT_Tensor ---
+	ot_tensor_from_i32 :: proc(data: [^]i32, shape: [^]i64, rank: c.size_t, dtype: i32, device_kind: i32, device_index: i32, requires_grad: bool) -> ^OT_Tensor ---
 
 	ot_tensor_rank :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_numel :: proc(t: ^OT_Tensor) -> i64 ---
@@ -48,6 +49,8 @@ foreign odintorch {
 	ot_tensor_contiguous :: proc(t: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_to_dtype :: proc(t: ^OT_Tensor, dtype: i32) -> ^OT_Tensor ---
 	ot_tensor_to_device :: proc(t: ^OT_Tensor, device_kind: i32, device_index: i32) -> ^OT_Tensor ---
+	ot_tensor_slice :: proc(t: ^OT_Tensor, dim: i64, start: i64, end: i64, step: i64) -> ^OT_Tensor ---
+	ot_tensor_index_select :: proc(t: ^OT_Tensor, dim: i64, index: ^OT_Tensor) -> ^OT_Tensor ---
 
 	ot_tensor_add :: proc(a: ^OT_Tensor, b: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_sub :: proc(a: ^OT_Tensor, b: ^OT_Tensor) -> ^OT_Tensor ---
@@ -69,6 +72,10 @@ foreign odintorch {
 	ot_tensor_sum_all :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_sum_dim :: proc(a: ^OT_Tensor, dim: i64, keepdim: bool) -> ^OT_Tensor ---
 	ot_tensor_mean_all :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
+	ot_tensor_mean_dim :: proc(a: ^OT_Tensor, dim: i64, keepdim: bool) -> ^OT_Tensor ---
+	ot_tensor_min_all :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
+	ot_tensor_max_all :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
+	ot_tensor_argmax :: proc(a: ^OT_Tensor, dim: i64, keepdim: bool) -> ^OT_Tensor ---
 
 	ot_tensor_set_requires_grad :: proc(t: ^OT_Tensor, requires_grad: bool) -> bool ---
 	ot_tensor_backward :: proc(t: ^OT_Tensor, gradient: ^OT_Tensor) -> bool ---

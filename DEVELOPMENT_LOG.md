@@ -4,6 +4,27 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — CPU reductions, indexing, and I32 creation slice
+
+### Changes made
+
+- `bridge/include/odintorch.h`, `bridge/src/odintorch.cpp`, `torch/c.odin`,
+  `torch/torch.odin`: added `ot_tensor_from_i32` / `from_slice_i32`,
+  `ot_tensor_mean_dim` / `mean_dim`, `ot_tensor_min_all` / `min_all`,
+  `ot_tensor_max_all` / `max_all`, `ot_tensor_argmax` / `argmax`,
+  `ot_tensor_slice` / `slice`, and `ot_tensor_index_select` / `index_select`.
+- `tests/odin/main.odin`, `tests/python/check_reference.py`: added 7 new
+  numerical cases (`from_i32`, `min_all`, `max_all`, `mean_dim`, `argmax_dim1`,
+  `slice_step2`, `index_select_cols`).
+
+### Verified test results (2026-12-16)
+
+Run: `./scripts/test.sh` (exit status 0).
+
+- **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+- **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+- **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 32 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+
 ## 2026-12-16 — Baseline bug fixes and test coverage expansion
 
 ### Environment used

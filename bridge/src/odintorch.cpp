@@ -386,6 +386,16 @@ ot_tensor *ot_tensor_from_i64(const int64_t *data, const int64_t *shape,
   OT_END(nullptr)
 }
 
+ot_tensor *ot_tensor_from_i32(const int32_t *data, const int64_t *shape,
+                              size_t rank, int32_t dtype, int32_t device_kind,
+                              int32_t device_index, bool requires_grad) {
+  OT_BEGIN
+  return tensor_from_typed_data<int32_t>(data, shape, rank, dtype, device_kind,
+                                         device_index, requires_grad,
+                                         torch::kInt32);
+  OT_END(nullptr)
+}
+
 int32_t ot_tensor_rank(const ot_tensor *t) {
   OT_BEGIN
   return static_cast<int32_t>(value_of(t).dim());
@@ -588,6 +598,24 @@ ot_tensor *ot_tensor_to_device(const ot_tensor *t, int32_t device_kind,
   OT_END(nullptr)
 }
 
+ot_tensor *ot_tensor_slice(const ot_tensor *t, int64_t dim, int64_t start,
+                           int64_t end, int64_t step) {
+  OT_BEGIN
+  const auto &value = value_of(t);
+  const int64_t d = normalize_dim(dim, value.dim());
+  return wrap(value.slice(d, start, end, step));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_index_select(const ot_tensor *t, int64_t dim,
+                                  const ot_tensor *index) {
+  OT_BEGIN
+  const auto &value = value_of(t);
+  const int64_t d = normalize_dim(dim, value.dim());
+  return wrap(value.index_select(d, value_of(index)));
+  OT_END(nullptr)
+}
+
 ot_tensor *ot_tensor_add(const ot_tensor *a, const ot_tensor *b) {
   OT_BEGIN
   return wrap(value_of(a) + value_of(b));
@@ -707,6 +735,34 @@ ot_tensor *ot_tensor_sum_dim(const ot_tensor *a, int64_t dim, bool keepdim) {
 ot_tensor *ot_tensor_mean_all(const ot_tensor *a) {
   OT_BEGIN
   return wrap(value_of(a).mean());
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_mean_dim(const ot_tensor *a, int64_t dim, bool keepdim) {
+  OT_BEGIN
+  const auto &value = value_of(a);
+  const int64_t d = normalize_dim(dim, value.dim());
+  return wrap(value.mean(at::IntArrayRef(&d, 1), keepdim));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_min_all(const ot_tensor *a) {
+  OT_BEGIN
+  return wrap(value_of(a).min());
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_max_all(const ot_tensor *a) {
+  OT_BEGIN
+  return wrap(value_of(a).max());
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_argmax(const ot_tensor *a, int64_t dim, bool keepdim) {
+  OT_BEGIN
+  const auto &value = value_of(a);
+  const int64_t d = normalize_dim(dim, value.dim());
+  return wrap(value.argmax(d, keepdim));
   OT_END(nullptr)
 }
 

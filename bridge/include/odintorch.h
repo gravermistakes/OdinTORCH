@@ -85,6 +85,9 @@ ot_tensor *ot_tensor_from_f64(const double *data, const int64_t *shape,
 ot_tensor *ot_tensor_from_i64(const int64_t *data, const int64_t *shape,
                               size_t rank, int32_t dtype, int32_t device_kind,
                               int32_t device_index, bool requires_grad);
+ot_tensor *ot_tensor_from_i32(const int32_t *data, const int64_t *shape,
+                              size_t rank, int32_t dtype, int32_t device_kind,
+                              int32_t device_index, bool requires_grad);
 
 /* Metadata. */
 int32_t ot_tensor_rank(const ot_tensor *t);
@@ -113,6 +116,10 @@ ot_tensor *ot_tensor_contiguous(const ot_tensor *t);
 ot_tensor *ot_tensor_to_dtype(const ot_tensor *t, int32_t dtype);
 ot_tensor *ot_tensor_to_device(const ot_tensor *t, int32_t device_kind,
                                int32_t device_index);
+ot_tensor *ot_tensor_slice(const ot_tensor *t, int64_t dim, int64_t start,
+                           int64_t end, int64_t step);
+ot_tensor *ot_tensor_index_select(const ot_tensor *t, int64_t dim,
+                                  const ot_tensor *index);
 
 /* Elementwise and matrix mathematics. Operands are never modified. */
 ot_tensor *ot_tensor_add(const ot_tensor *a, const ot_tensor *b);
@@ -135,6 +142,10 @@ ot_tensor *ot_tensor_cos(const ot_tensor *a);
 ot_tensor *ot_tensor_sum_all(const ot_tensor *a);
 ot_tensor *ot_tensor_sum_dim(const ot_tensor *a, int64_t dim, bool keepdim);
 ot_tensor *ot_tensor_mean_all(const ot_tensor *a);
+ot_tensor *ot_tensor_mean_dim(const ot_tensor *a, int64_t dim, bool keepdim);
+ot_tensor *ot_tensor_min_all(const ot_tensor *a);
+ot_tensor *ot_tensor_max_all(const ot_tensor *a);
+ot_tensor *ot_tensor_argmax(const ot_tensor *a, int64_t dim, bool keepdim);
 
 /* Autograd. Gradients are accumulated into leaves by ot_tensor_backward(). */
 bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad);
