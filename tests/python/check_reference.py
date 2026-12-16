@@ -100,6 +100,13 @@ def reference_cases():
     cases["futhark_vector_add_tensor"] = fa + fb
     cases["futhark_saxpy_tensor"] = 2.5 * fa + fb
 
+    fm1 = f32([1, 2, 3, 4, 5, 6], (2, 3))
+    fm2 = f32([0.5, -1.0, 2.0, 1.5, 0.0, -0.5], (3, 2))
+    cases["futhark_row_sum"] = fm1.sum(dim=1)
+    cases["futhark_matmul_2d"] = fm1 @ fm2
+    cases["futhark_row_sum_tensor"] = fm1.sum(dim=1)
+    cases["futhark_matmul_tensor"] = fm1 @ fm2
+
     return {name: value.detach().cpu() for name, value in cases.items()}
 
 

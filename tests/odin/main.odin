@@ -484,6 +484,25 @@ test_futhark :: proc() {
 	empty_t_saxpy := futhark.saxpy_tensor(&ctx, 2.5, empty_ta, empty_tb)
 	check(torch.numel(empty_t_saxpy) == 0, "Futhark empty saxpy_tensor")
 
+	m2a_data := []f32{1, 2, 3, 4, 5, 6}
+	m2b_data := []f32{0.5, -1.0, 2.0, 1.5, 0.0, -0.5}
+	row_sum_data := futhark.row_sum_2d(&ctx, m2a_data, 2, 3)
+	defer delete(row_sum_data)
+	row_sum_t := torch.from_slice_f32(row_sum_data, []i64{2})
+	emit_result("futhark_row_sum", row_sum_t)
+
+	mm_data := futhark.matmul_2d(&ctx, m2a_data, m2b_data, 2, 3, 2)
+	defer delete(mm_data)
+	mm_t := torch.from_slice_f32(mm_data, []i64{2, 2})
+	emit_result("futhark_matmul_2d", mm_t)
+
+	m2a_t := torch.from_slice_f32(m2a_data, []i64{2, 3})
+	m2b_t := torch.from_slice_f32(m2b_data, []i64{3, 2})
+	row_sum_tensor_res := futhark.row_sum_tensor(&ctx, m2a_t)
+	emit_result("futhark_row_sum_tensor", row_sum_tensor_res)
+	mm_tensor_res := futhark.matmul_tensor(&ctx, m2a_t, m2b_t)
+	emit_result("futhark_matmul_tensor", mm_tensor_res)
+
 	torch.destroy(&ta)
 	torch.destroy(&tb)
 	torch.destroy(&tensor_sum)
@@ -492,6 +511,12 @@ test_futhark :: proc() {
 	torch.destroy(&empty_tb)
 	torch.destroy(&empty_t_add)
 	torch.destroy(&empty_t_saxpy)
+	torch.destroy(&row_sum_t)
+	torch.destroy(&mm_t)
+	torch.destroy(&m2a_t)
+	torch.destroy(&m2b_t)
+	torch.destroy(&row_sum_tensor_res)
+	torch.destroy(&mm_tensor_res)
 }
 
 main :: proc() {

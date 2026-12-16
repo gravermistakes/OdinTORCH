@@ -4,6 +4,28 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — Futhark 2-D kernels and tensor adapters
+
+### Changes made
+
+- `kernels/vector_ops.fut`: added 2-D F32 entry points `row_sum` and
+  `matmul_f32`.
+- `futhark/futhark.odin`: bound `futhark_{new,free,values}_f32_2d`,
+  `futhark_entry_row_sum`, and `futhark_entry_matmul_f32`; added slice
+  wrappers (`row_sum_2d`, `matmul_2d`) and explicit-copy tensor adapters
+  (`row_sum_tensor`, `matmul_tensor`).
+- `tests/odin/main.odin`, `tests/python/check_reference.py`: added 4 new
+  numerical cases (`futhark_row_sum`, `futhark_matmul_2d`,
+  `futhark_row_sum_tensor`, `futhark_matmul_tensor`).
+
+### Verified test results (2026-12-16)
+
+Run: `./scripts/test.sh` (exit status 0).
+
+- **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+- **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+- **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 36 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+
 ## 2026-12-16 — CPU reductions, indexing, and I32 creation slice
 
 ### Changes made

@@ -30,9 +30,15 @@ foreign kernels {
 	futhark_free_f32_1d :: proc(ctx: ^Futhark_Context_Handle, arr: ^Futhark_Array_Handle) -> c.int ---
 	futhark_values_f32_1d :: proc(ctx: ^Futhark_Context_Handle, arr: ^Futhark_Array_Handle, data: [^]f32) -> c.int ---
 
+	futhark_new_f32_2d :: proc(ctx: ^Futhark_Context_Handle, data: [^]f32, dim0: i64, dim1: i64) -> ^Futhark_Array_Handle ---
+	futhark_free_f32_2d :: proc(ctx: ^Futhark_Context_Handle, arr: ^Futhark_Array_Handle) -> c.int ---
+	futhark_values_f32_2d :: proc(ctx: ^Futhark_Context_Handle, arr: ^Futhark_Array_Handle, data: [^]f32) -> c.int ---
+
 	// Generated entry points for kernels/vector_ops.fut.
 	futhark_entry_vector_add :: proc(ctx: ^Futhark_Context_Handle, out: ^^Futhark_Array_Handle, n: i64, xs: ^Futhark_Array_Handle, ys: ^Futhark_Array_Handle) -> c.int ---
 	futhark_entry_saxpy :: proc(ctx: ^Futhark_Context_Handle, out: ^^Futhark_Array_Handle, alpha: f32, n: i64, xs: ^Futhark_Array_Handle, ys: ^Futhark_Array_Handle) -> c.int ---
+	futhark_entry_row_sum :: proc(ctx: ^Futhark_Context_Handle, out: ^^Futhark_Array_Handle, m: i64, n: i64, xss: ^Futhark_Array_Handle) -> c.int ---
+	futhark_entry_matmul_f32 :: proc(ctx: ^Futhark_Context_Handle, out: ^^Futhark_Array_Handle, m: i64, k: i64, n: i64, a: ^Futhark_Array_Handle, b: ^Futhark_Array_Handle) -> c.int ---
 }
 
 // Context owns a Futhark runtime context and its config. Zero value is
@@ -209,5 +215,116 @@ saxpy_tensor :: proc(ctx: ^Context, alpha: f32, x, y: torch.Tensor) -> torch.Ten
 	defer delete(result_data)
 
 	result_shape := []i64{i64(len(result_data))}
+	return torch.from_slice_f32(result_data, result_shape)
+}
+
+@(private = "file")
+new_f32_2d_array :: proc(ctx: ^Futhark_Context_Handle, data: []f32, rows, cols: i64) -> ^Futhark_Array_Handle {
+	handle := futhark_new_f32_2d(ctx, raw_data(data), rows, cols)
+	if handle == nil {
+		report_error(ctx, -1)
+	}
+	return handle
+}
+
+// row_sum_2d sums each row of a row-major (m x n) F32 slice.
+row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> []f32 {
+	if m < 0 || n < 0 {
+		panic("Futhark row_sum_2d: dimensions must be non-negative")
+	}
+	if i64(len(data)) != m * n {
+		panic("Futhark row_sum_2d: data length does not match m * n")
+	}
+	result := make([]f32, int(m))
+	if m == 0 || n == 0 {
+		return result
+	}
+	ctx_handle := context_of(ctx)
+	xss := new_f32_2d_array(ctx_handle, data, m, n)
+	defer _ = futhark_free_f32_2d(ctx_handle, xss)
+
+	out: ^Futhark_Array_Handle = nil
+	check_status(ctx_handle, futhark_entry_row_sum(ctx_handle, &out, m, n, xss))
+	if out == nil {
+		report_error(ctx_handle, -1)
+	}
+	defer _ = futhark_free_f32_1d(ctx_handle, out)
+
+	check_status(ctx_handle, futhark_context_sync(ctx_handle))
+	check_status(ctx_handle, futhark_values_f32_1d(ctx_handle, out, raw_data(result)))
+	return result
+}
+
+// matmul_2d multiplies row-major (m x k) and (k x n) F32 slices.
+matmul_2d :: proc(ctx: ^Context, a, b: []f32, m, k, n: i64) -> []f32 {
+	if m < 0 || k < 0 || n < 0 {
+		panic("Futhark matmul_2d: dimensions must be non-negative")
+	}
+	if i64(len(a)) != m * k || i64(len(b)) != k * n {
+		panic("Futhark matmul_2d: input lengths do not match dimensions")
+	}
+	result := make([]f32, int(m * n))
+	if m == 0 || k == 0 || n == 0 {
+		return result
+	}
+	ctx_handle := context_of(ctx)
+	fa := new_f32_2d_array(ctx_handle, a, m, k)
+	defer _ = futhark_free_f32_2d(ctx_handle, fa)
+	fb := new_f32_2d_array(ctx_handle, b, k, n)
+	defer _ = futhark_free_f32_2d(ctx_handle, fb)
+
+	out: ^Futhark_Array_Handle = nil
+	check_status(ctx_handle, futhark_entry_matmul_f32(ctx_handle, &out, m, k, n, fa, fb))
+	if out == nil {
+		report_error(ctx_handle, -1)
+	}
+	defer _ = futhark_free_f32_2d(ctx_handle, out)
+
+	check_status(ctx_handle, futhark_context_sync(ctx_handle))
+	check_status(ctx_handle, futhark_values_f32_2d(ctx_handle, out, raw_data(result)))
+	return result
+}
+
+// row_sum_tensor sums each row of a 2-D F32 tensor via Futhark (explicit copy).
+row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> torch.Tensor {
+	if torch.dtype(t) != .F32 || torch.rank(t) != 2 {
+		panic("Futhark row_sum_tensor: input must be a 2-D F32 tensor")
+	}
+	dims := torch.shape(t)
+	defer delete(dims)
+	data := torch.to_f32_slice(t)
+	defer delete(data)
+
+	result_data := row_sum_2d(ctx, data, dims[0], dims[1])
+	defer delete(result_data)
+
+	result_shape := []i64{dims[0]}
+	return torch.from_slice_f32(result_data, result_shape)
+}
+
+// matmul_tensor multiplies two 2-D F32 tensors via Futhark (explicit copy).
+matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
+	if torch.dtype(a) != .F32 || torch.dtype(b) != .F32 {
+		panic("Futhark matmul_tensor: inputs must have dtype F32")
+	}
+	if torch.rank(a) != 2 || torch.rank(b) != 2 {
+		panic("Futhark matmul_tensor: inputs must be 2-D")
+	}
+	a_dims := torch.shape(a)
+	defer delete(a_dims)
+	b_dims := torch.shape(b)
+	defer delete(b_dims)
+	if a_dims[1] != b_dims[0] {
+		panic("Futhark matmul_tensor: inner dimensions must match")
+	}
+	a_data := torch.to_f32_slice(a)
+	defer delete(a_data)
+	b_data := torch.to_f32_slice(b)
+	defer delete(b_data)
+
+	result_data := matmul_2d(ctx, a_data, b_data, a_dims[0], a_dims[1], b_dims[1])
+	defer delete(result_data)
+
+	result_shape := []i64{a_dims[0], b_dims[1]}
 	return torch.from_slice_f32(result_data, result_shape)
 }
