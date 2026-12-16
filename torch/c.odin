@@ -77,8 +77,12 @@ foreign odintorch {
 	ot_tensor_max_all :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_argmax :: proc(a: ^OT_Tensor, dim: i64, keepdim: bool) -> ^OT_Tensor ---
 
+	ot_grad_enabled :: proc() -> bool ---
+	ot_set_grad_enabled :: proc(enabled: bool) -> bool ---
 	ot_tensor_set_requires_grad :: proc(t: ^OT_Tensor, requires_grad: bool) -> bool ---
+	ot_tensor_retain_grad :: proc(t: ^OT_Tensor) -> bool ---
 	ot_tensor_backward :: proc(t: ^OT_Tensor, gradient: ^OT_Tensor) -> bool ---
+	ot_tensor_backward_ex :: proc(t: ^OT_Tensor, gradient: ^OT_Tensor, retain_graph: bool, create_graph: bool) -> bool ---
 	ot_tensor_zero_grad :: proc(t: ^OT_Tensor) -> bool ---
 	ot_tensor_has_grad :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_grad :: proc(t: ^OT_Tensor) -> ^OT_Tensor ---

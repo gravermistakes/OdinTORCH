@@ -4,6 +4,33 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — Autograd extensions: no_grad, retain_graph, and non-leaf retain_grad
+
+### Changes made
+
+- `bridge/include/odintorch.h`, `bridge/src/odintorch.cpp`, `torch/c.odin`,
+  `torch/torch.odin`: added `ot_grad_enabled` / `grad_enabled`,
+  `ot_set_grad_enabled` / `set_grad_enabled` + `begin_no_grad`/`end_no_grad`,
+  `ot_tensor_retain_grad` / `retain_grad`, and `ot_tensor_backward_ex` /
+  `backward_ex` (`retain_graph`, `create_graph`). Updated `ot_tensor_has_grad`
+  and `ot_tensor_grad` to expose gradients on non-leaf tensors marked with
+  `retain_grad()`.
+- `bridge/tests/smoke.c`: verified that a second `backward` without
+  `retain_graph` fails cleanly and sets `ot_last_error()`.
+- `tests/odin/main.odin`, `tests/python/check_reference.py`: added
+  `test_autograd_extensions` covering `no_grad` tracking/restoration,
+  `retain_graph` accumulation, non-leaf `retain_grad`, `zero_grad` buffer
+  retention, and lifetime cleanup (`ag5_retain_leaf_grad`,
+  `ag5_retain_nonleaf_grad`).
+
+### Verified test results (2026-12-16)
+
+Run: `./scripts/test.sh` (exit status 0).
+
+- **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+- **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+- **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 38 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+
 ## 2026-12-16 — Futhark 2-D kernels and tensor adapters
 
 ### Changes made

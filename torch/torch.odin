@@ -525,9 +525,37 @@ argmax :: proc(a: Tensor, dim: i64, keepdim := false) -> Tensor {
 
 // Autograd -------------------------------------------------------------------
 
+No_Grad_Guard :: struct {
+	previous: bool,
+}
+
+grad_enabled :: proc() -> bool {
+	return ot_grad_enabled()
+}
+
+set_grad_enabled :: proc(enabled: bool) -> bool {
+	return ot_set_grad_enabled(enabled)
+}
+
+// begin_no_grad disables gradient tracking and returns a guard for end_no_grad.
+begin_no_grad :: proc() -> No_Grad_Guard {
+	return No_Grad_Guard{previous = ot_set_grad_enabled(false)}
+}
+
+end_no_grad :: proc(guard: No_Grad_Guard) {
+	_ = ot_set_grad_enabled(guard.previous)
+}
+
 // set_requires_grad changes a leaf tensor in place.
 set_requires_grad :: proc(t: Tensor, value: bool) {
 	if !ot_tensor_set_requires_grad(handle_of(t), value) {
+		fail()
+	}
+}
+
+// retain_grad enables .grad() accumulation on a non-leaf tensor.
+retain_grad :: proc(t: Tensor) {
+	if !ot_tensor_retain_grad(handle_of(t)) {
 		fail()
 	}
 }
@@ -542,6 +570,17 @@ backward :: proc(t: Tensor) {
 // backward_with_grad supplies the vector for a vector-Jacobian product.
 backward_with_grad :: proc(t, gradient: Tensor) {
 	if !ot_tensor_backward(handle_of(t), handle_of(gradient)) {
+		fail()
+	}
+}
+
+// backward_ex runs backward with explicit retain_graph and create_graph flags.
+backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, create_graph := false) {
+	grad_handle: ^OT_Tensor = nil
+	if gradient.handle != nil {
+		grad_handle = gradient.handle
+	}
+	if !ot_tensor_backward_ex(handle_of(t), grad_handle, retain_graph, create_graph) {
 		fail()
 	}
 }

@@ -147,9 +147,15 @@ ot_tensor *ot_tensor_min_all(const ot_tensor *a);
 ot_tensor *ot_tensor_max_all(const ot_tensor *a);
 ot_tensor *ot_tensor_argmax(const ot_tensor *a, int64_t dim, bool keepdim);
 
-/* Autograd. Gradients are accumulated into leaves by ot_tensor_backward(). */
+/* Autograd. Gradients are accumulated into leaves (and retained non-leaves)
+ * by ot_tensor_backward() / ot_tensor_backward_ex(). */
+bool ot_grad_enabled(void);
+bool ot_set_grad_enabled(bool enabled);
 bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad);
+bool ot_tensor_retain_grad(ot_tensor *t);
 bool ot_tensor_backward(ot_tensor *t, const ot_tensor *gradient);
+bool ot_tensor_backward_ex(ot_tensor *t, const ot_tensor *gradient,
+                           bool retain_graph, bool create_graph);
 bool ot_tensor_zero_grad(ot_tensor *t);
 int32_t ot_tensor_has_grad(const ot_tensor *t);
 ot_tensor *ot_tensor_grad(const ot_tensor *t);

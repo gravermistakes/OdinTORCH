@@ -433,6 +433,49 @@ test_autograd_accumulation :: proc() {
 	torch.destroy(&zeroed)
 }
 
+test_autograd_extensions :: proc() {
+	check(torch.grad_enabled(), "grad_enabled defaults to true")
+
+	x := torch.from_slice_f64([]f64{2.0, -3.0, 0.5}, []i64{3}, .F64, true)
+	guard := torch.begin_no_grad()
+	check(!torch.grad_enabled(), "begin_no_grad disables grad tracking")
+	no_grad_y := torch.mul(x, x)
+	check(!torch.requires_grad(no_grad_y), "ops under no_grad do not require grad")
+	torch.end_no_grad(guard)
+	check(torch.grad_enabled(), "end_no_grad restores grad tracking")
+
+	y := torch.mul(x, x)
+	torch.retain_grad(y)
+	loss := torch.sum_all(y)
+	torch.backward_ex(loss, retain_graph = true)
+	torch.backward_ex(loss, retain_graph = false)
+
+	check(!torch.has_grad(loss), "unretained non-leaf has no grad")
+	check(torch.has_grad(y), "retained non-leaf has grad")
+	gx, has_gx := torch.grad(x)
+	check(has_gx, "retain_graph leaf has grad")
+	gy, has_gy := torch.grad(y)
+	check(has_gy, "retained non-leaf grad handle")
+	emit_result("ag5_retain_leaf_grad", gx)
+	emit_result("ag5_retain_nonleaf_grad", gy)
+
+	torch.zero_grad(x)
+	torch.zero_grad(y)
+	gx_zero, has_gx_zero := torch.grad(x)
+	check(has_gx_zero, "leaf grad buffer kept after zero_grad")
+	gy_zero, has_gy_zero := torch.grad(y)
+	check(has_gy_zero, "non-leaf grad buffer kept after zero_grad")
+
+	torch.destroy(&no_grad_y)
+	torch.destroy(&loss)
+	torch.destroy(&y)
+	torch.destroy(&x)
+	torch.destroy(&gx)
+	torch.destroy(&gy)
+	torch.destroy(&gx_zero)
+	torch.destroy(&gy_zero)
+}
+
 test_futhark :: proc() {
 	ctx := futhark.create_context()
 	defer futhark.destroy_context(&ctx)
@@ -538,6 +581,7 @@ main :: proc() {
 	test_autograd_matmul()
 	test_autograd_vector_jacobian()
 	test_autograd_accumulation()
+	test_autograd_extensions()
 	test_futhark()
 
 	fmt.println("ODIN_TESTS_PASSED")

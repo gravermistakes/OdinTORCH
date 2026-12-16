@@ -766,6 +766,20 @@ ot_tensor *ot_tensor_argmax(const ot_tensor *a, int64_t dim, bool keepdim) {
   OT_END(nullptr)
 }
 
+bool ot_grad_enabled(void) {
+  OT_BEGIN
+  return torch::GradMode::is_enabled();
+  OT_END(false)
+}
+
+bool ot_set_grad_enabled(bool enabled) {
+  OT_BEGIN
+  const bool previous = torch::GradMode::is_enabled();
+  torch::GradMode::set_enabled(enabled);
+  return previous;
+  OT_END(false)
+}
+
 bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad) {
   OT_BEGIN
   mutable_value_of(t).set_requires_grad(requires_grad);
@@ -773,16 +787,26 @@ bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad) {
   OT_END(false)
 }
 
-bool ot_tensor_backward(ot_tensor *t, const ot_tensor *gradient) {
+bool ot_tensor_retain_grad(ot_tensor *t) {
   OT_BEGIN
-  auto &value = mutable_value_of(t);
-  if (gradient == nullptr) {
-    value.backward();
-  } else {
-    value.backward(value_of(gradient));
-  }
+  mutable_value_of(t).retain_grad();
   return true;
   OT_END(false)
+}
+
+bool ot_tensor_backward_ex(ot_tensor *t, const ot_tensor *gradient,
+                           bool retain_graph, bool create_graph) {
+  OT_BEGIN
+  auto &value = mutable_value_of(t);
+  const torch::Tensor grad_tensor =
+      gradient == nullptr ? torch::Tensor() : value_of(gradient);
+  value.backward(grad_tensor, retain_graph, create_graph);
+  return true;
+  OT_END(false)
+}
+
+bool ot_tensor_backward(ot_tensor *t, const ot_tensor *gradient) {
+  return ot_tensor_backward_ex(t, gradient, false, false);
 }
 
 bool ot_tensor_zero_grad(ot_tensor *t) {
@@ -798,7 +822,7 @@ bool ot_tensor_zero_grad(ot_tensor *t) {
 int32_t ot_tensor_has_grad(const ot_tensor *t) {
   OT_BEGIN
   const auto &value = value_of(t);
-  if (!value.is_leaf()) {
+  if (!value.is_leaf() && !value.retains_grad()) {
     return 0;
   }
   return value.grad().defined() ? 1 : 0;
@@ -808,9 +832,9 @@ int32_t ot_tensor_has_grad(const ot_tensor *t) {
 ot_tensor *ot_tensor_grad(const ot_tensor *t) {
   OT_BEGIN
   const auto &value = value_of(t);
-  // Only leaf tensors accumulate .grad(). Avoid LibTorch's warning for
-  // non-leaf .grad access by treating that case as "no gradient".
-  if (!value.is_leaf()) {
+  // Only leaf tensors and non-leaves marked with retain_grad() accumulate
+  // .grad(). Avoid LibTorch's warning on unretained non-leaf .grad access.
+  if (!value.is_leaf() && !value.retains_grad()) {
     return nullptr;
   }
   const auto &grad = value.grad();

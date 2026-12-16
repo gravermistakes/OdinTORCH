@@ -93,6 +93,15 @@ def reference_cases():
     x.grad.zero_()
     cases["ag4_zeroed"] = x.grad.detach().clone()
 
+    x = f64([2.0, -3.0, 0.5], (3,)).requires_grad_(True)
+    y = x * x
+    y.retain_grad()
+    loss = y.sum()
+    loss.backward(retain_graph=True)
+    loss.backward(retain_graph=False)
+    cases["ag5_retain_leaf_grad"] = x.grad.detach().clone()
+    cases["ag5_retain_nonleaf_grad"] = y.grad.detach().clone()
+
     fa = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.float32)
     fb = torch.tensor([8, 7, 6, 5, 4, 3, 2, 1], dtype=torch.float32)
     cases["futhark_vector_add"] = fa + fb

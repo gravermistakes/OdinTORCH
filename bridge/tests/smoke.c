@@ -73,6 +73,9 @@ int main(void) {
   ot_tensor *weighted = ot_tensor_mul_scalar(squared, 2.0);
   ot_tensor *loss = ot_tensor_sum_all(weighted);
   CHECK(ot_tensor_backward(loss, NULL), "backward");
+  CHECK(!ot_tensor_backward(loss, NULL),
+        "second backward without retain_graph fails");
+  CHECK(ot_last_error() != NULL, "second backward sets last error");
   CHECK(ot_tensor_has_grad(x) == 1, "x has grad");
   ot_tensor *grad = ot_tensor_grad(x);
   CHECK(grad != NULL, "grad handle");
