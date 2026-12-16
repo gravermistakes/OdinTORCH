@@ -6,6 +6,7 @@ package torch
 
 import "core:c"
 import "core:fmt"
+import "core:strings"
 
 DType :: enum i32 {
 	F32 = 0,
@@ -52,6 +53,14 @@ device_count :: proc(kind: Device_Kind) -> i32 {
 		fail()
 	}
 	return count
+}
+
+@(private = "file")
+native_error_string :: proc() -> string {
+	if message := ot_last_error(); message != nil {
+		return strings.clone_from_cstring(message)
+	}
+	return strings.clone("OdinTORCH: native operation failed without an error message")
 }
 
 @(private = "file")
@@ -624,4 +633,144 @@ destroy :: proc(t: ^Tensor) {
 	}
 	ot_tensor_free(t.handle)
 	t.handle = nil
+}
+
+// Recoverable API ------------------------------------------------------------
+//
+// Each try_* procedure returns an empty string on success, or a heap-allocated
+// error message (free with delete(err)) on failure instead of panicking.
+
+@(private = "file")
+try_wrap :: proc(handle: ^OT_Tensor) -> (Tensor, string) {
+	if handle == nil {
+		return Tensor{}, native_error_string()
+	}
+	return Tensor{handle = handle}, ""
+}
+
+@(private = "file")
+try_handle_of :: proc(t: Tensor) -> (^OT_Tensor, string) {
+	if t.handle == nil {
+		return nil, strings.clone("OdinTORCH: use of an uninitialized or destroyed Tensor")
+	}
+	return t.handle, ""
+}
+
+try_zeros :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> (Tensor, string) {
+	return try_wrap(ot_tensor_zeros(
+		shape_ptr(shape),
+		c.size_t(len(shape)),
+		i32(dtype),
+		i32(device.kind),
+		device.index,
+		requires_grad,
+	))
+}
+
+try_from_slice_f64 :: proc(data: []f64, shape: []i64, dtype := DType.F64, requires_grad := false, device := Device{}) -> (Tensor, string) {
+	count: i64 = 1
+	for dim in shape {
+		if dim < 0 {
+			return Tensor{}, strings.clone("OdinTORCH: shape dimensions must be non-negative")
+		}
+		if dim != 0 && count > max(i64) / dim {
+			return Tensor{}, strings.clone("OdinTORCH: shape element count overflows i64")
+		}
+		count *= dim
+	}
+	if i64(len(data)) < count {
+		return Tensor{}, strings.clone("OdinTORCH: data slice is shorter than the shape requires")
+	}
+	ptr: [^]f64 = nil
+	if count > 0 {
+		ptr = raw_data(data)
+	}
+	return try_wrap(ot_tensor_from_f64(
+		ptr,
+		shape_ptr(shape),
+		c.size_t(len(shape)),
+		i32(dtype),
+		i32(device.kind),
+		device.index,
+		requires_grad,
+	))
+}
+
+try_reshape :: proc(t: Tensor, new_shape: []i64) -> (Tensor, string) {
+	h, err := try_handle_of(t)
+	if err != "" {
+		return Tensor{}, err
+	}
+	return try_wrap(ot_tensor_reshape(h, shape_ptr(new_shape), c.size_t(len(new_shape))))
+}
+
+try_slice :: proc(t: Tensor, dim, start, end: i64, step: i64 = 1) -> (Tensor, string) {
+	h, err := try_handle_of(t)
+	if err != "" {
+		return Tensor{}, err
+	}
+	return try_wrap(ot_tensor_slice(h, dim, start, end, step))
+}
+
+try_to_device :: proc(t: Tensor, target := Device{}) -> (Tensor, string) {
+	h, err := try_handle_of(t)
+	if err != "" {
+		return Tensor{}, err
+	}
+	return try_wrap(ot_tensor_to_device(h, i32(target.kind), target.index))
+}
+
+try_matmul :: proc(a, b: Tensor) -> (Tensor, string) {
+	ha, err_a := try_handle_of(a)
+	if err_a != "" {
+		return Tensor{}, err_a
+	}
+	hb, err_b := try_handle_of(b)
+	if err_b != "" {
+		return Tensor{}, err_b
+	}
+	return try_wrap(ot_tensor_matmul(ha, hb))
+}
+
+try_backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, create_graph := false) -> string {
+	h, err := try_handle_of(t)
+	if err != "" {
+		return err
+	}
+	grad_handle: ^OT_Tensor = nil
+	if gradient.handle != nil {
+		grad_handle = gradient.handle
+	}
+	if !ot_tensor_backward_ex(h, grad_handle, retain_graph, create_graph) {
+		return native_error_string()
+	}
+	return ""
+}
+
+try_to_f64_slice :: proc(t: Tensor) -> ([]f64, string) {
+	h, err := try_handle_of(t)
+	if err != "" {
+		return nil, err
+	}
+	dt := ot_tensor_dtype(h)
+	if dt < 0 {
+		return nil, native_error_string()
+	}
+	if DType(dt) != .F64 {
+		return nil, strings.clone("OdinTORCH: try_to_f64_slice requires an F64 tensor")
+	}
+	n := ot_tensor_numel(h)
+	if n < 0 {
+		return nil, native_error_string()
+	}
+	count := int(n)
+	result := make([]f64, count)
+	if count == 0 {
+		return result, ""
+	}
+	if !ot_tensor_copy_data(h, rawptr(raw_data(result)), c.size_t(count * size_of(f64))) {
+		delete(result)
+		return nil, native_error_string()
+	}
+	return result, ""
 }

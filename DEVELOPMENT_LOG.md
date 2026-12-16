@@ -4,6 +4,29 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — Recoverable Odin error API and ASan/LSan verification
+
+### Changes made
+
+- `torch/torch.odin`: added non-panicking recoverable wrappers (`try_zeros`,
+  `try_from_slice_f64`, `try_reshape`, `try_slice`, `try_to_device`,
+  `try_matmul`, `try_backward_ex`, `try_to_f64_slice`) returning heap-allocated
+  error strings on failure (free with `delete(err)`) or `""` on success.
+- `tests/odin/main.odin`: added `test_recoverable_errors` covering ROCm
+  rejection, shape/step/numel errors, double-backward without `retain_graph`,
+  zero-value `Tensor` handling, and successful `try_*` paths.
+
+### Verified test results (2026-12-16)
+
+1. `./scripts/test.sh` (exit status 0):
+   - **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+   - **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+   - **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 38 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+2. **Sanitizer checks**:
+   - `odintorch_c_smoke` compiled with `-fsanitize=address,leak` and run with
+     `ASAN_OPTIONS=detect_leaks=1`: passed with 0 leaks and 0 memory errors.
+   - `odintorch_odin_tests` linked with `-fsanitize=leak`: passed with 0 leaks.
+
 ## 2026-12-16 — Autograd extensions: no_grad, retain_graph, and non-leaf retain_grad
 
 ### Changes made

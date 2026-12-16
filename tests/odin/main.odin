@@ -476,6 +476,53 @@ test_autograd_extensions :: proc() {
 	torch.destroy(&gy_zero)
 }
 
+test_recoverable_errors :: proc() {
+	_, rocm_err := torch.try_zeros([]i64{2}, .F32, false, torch.Device{kind = .ROCM, index = 0})
+	check(rocm_err != "", "try_zeros rejects ROCm without panicking")
+	delete(rocm_err)
+
+	a, err_a := torch.try_from_slice_f64([]f64{1, 2, 3, 4, 5, 6}, []i64{2, 3}, .F64, true)
+	check(err_a == "", "try_from_slice_f64 succeeds")
+	defer torch.destroy(&a)
+
+	_, dev_err := torch.try_to_device(a, torch.Device{kind = .ROCM, index = 0})
+	check(dev_err != "", "try_to_device rejects ROCm without panicking")
+	delete(dev_err)
+
+	_, mm_err := torch.try_matmul(a, a)
+	check(mm_err != "", "try_matmul rejects incompatible shapes without panicking")
+	delete(mm_err)
+
+	_, rs_err := torch.try_reshape(a, []i64{5, 5})
+	check(rs_err != "", "try_reshape rejects incompatible numel without panicking")
+	delete(rs_err)
+
+	_, sl_err := torch.try_slice(a, 0, 0, 1, 0)
+	check(sl_err != "", "try_slice rejects zero step without panicking")
+	delete(sl_err)
+
+	sq := torch.mul(a, a)
+	defer torch.destroy(&sq)
+	loss := torch.sum_all(sq)
+	defer torch.destroy(&loss)
+
+	bw1_err := torch.try_backward_ex(loss, retain_graph = false)
+	check(bw1_err == "", "first try_backward_ex succeeds")
+	bw2_err := torch.try_backward_ex(loss, retain_graph = false)
+	check(bw2_err != "", "second try_backward_ex without retain_graph returns error")
+	delete(bw2_err)
+
+	vals, copy_err := torch.try_to_f64_slice(a)
+	check(copy_err == "", "try_to_f64_slice succeeds")
+	defer delete(vals)
+	check(len(vals) == 6 && vals[0] == 1.0 && vals[5] == 6.0, "try_to_f64_slice values")
+
+	empty_t := torch.Tensor{}
+	_, nil_err := torch.try_reshape(empty_t, []i64{1})
+	check(nil_err != "", "try_reshape rejects zero-value Tensor without panicking")
+	delete(nil_err)
+}
+
 test_futhark :: proc() {
 	ctx := futhark.create_context()
 	defer futhark.destroy_context(&ctx)
@@ -582,6 +629,7 @@ main :: proc() {
 	test_autograd_vector_jacobian()
 	test_autograd_accumulation()
 	test_autograd_extensions()
+	test_recoverable_errors()
 	test_futhark()
 
 	fmt.println("ODIN_TESTS_PASSED")
