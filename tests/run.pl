@@ -383,4 +383,10 @@ subtest 'Architectural convergence regression suite' => sub {
     like($out, qr/^1\.\.7$/m, 'convergence suite reports all seven subtests');
 };
 
+subtest 'Adversarial corrections OT-001..OT-005 and provider capability separation' => sub {
+    my $out = `perl "$root/tests/adversarial/run.pl" 2>&1`;
+    my $rc = $? >> 8;
+    is($rc, 0, 'adversarial regression suite passes') or diag($out);
+};
+
 done_testing();
