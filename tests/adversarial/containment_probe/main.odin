@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "odintorch:futhark"
@@ -22,9 +23,16 @@ alloc_thread :: proc(t: ^thread.Thread) {
 	}
 }
 
+inherit_thread :: proc(t: ^thread.Thread) {
+	_, err := futhark.try_vector_add(nil, []f32{1, 2, 3, 4}, []f32{8, 7, 6, 5})
+	if err != "" {
+		delete(err)
+	}
+}
+
 main :: proc() {
 	if len(os.args) < 2 {
-		fmt.eprintln("usage: containment_probe <normal|timeout|multithreaded|cleanup>")
+		fmt.eprintln("usage: containment_probe <normal|timeout|multithreaded|cleanup|sigpipe_check|die_transmit|concurrent_inherit>")
 		os.exit(2)
 	}
 	switch os.args[1] {
@@ -60,6 +68,48 @@ main :: proc() {
 			contained += 1
 		}
 		fmt.printfln("CONTAINED_COUNT=%d", contained)
+	case "sigpipe_check":
+		// Force the default disposition, then require Futhark execution to
+		// establish SIGPIPE handling before transmitting requests.
+		_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+		res, err := futhark.try_vector_add(nil, []f32{1, 2, 3, 4}, []f32{8, 7, 6, 5})
+		check(err == "", fmt.aprintf("sigpipe normal call: %s", err))
+		defer delete(res)
+		prev := posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+		handled := prev == auto_cast posix.SIG_IGN
+		fmt.printfln("SIGPIPE_HANDLED=%d", 1 if handled else 0)
+	case "die_transmit":
+		// Force the default SIGPIPE disposition so containment must handle it.
+		_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
+		n := 1_048_576
+		a := make([]f32, n)
+		defer delete(a)
+		b := make([]f32, n)
+		defer delete(b)
+		for i in 0 ..< n {
+			a[i] = 1.5
+			b[i] = 2.5
+		}
+		res, err := futhark.try_vector_add(nil, a, b)
+		if err == "" {
+			delete(res)
+			fmt.println("UNEXPECTED_SUCCESS")
+			os.exit(1)
+		}
+		defer delete(err)
+		fmt.printfln("CONTAINED_ERR=%s", err)
+		fmt.println("PARENT_ALIVE=1")
+	case "concurrent_inherit":
+		t := thread.create(inherit_thread)
+		thread.start(t)
+		time.sleep(250 * time.Millisecond)
+		_, err := futhark.try_vector_add(nil, []f32{1, 2, 3, 4}, []f32{8, 7, 6, 5})
+		if err != "" {
+			delete(err)
+		}
+		thread.join(t)
+		thread.destroy(t)
+		fmt.println("CONCURRENT_CALLS_DONE=2")
 	case "multithreaded":
 		threads: [4]^thread.Thread
 		for i in 0 ..< 4 {
