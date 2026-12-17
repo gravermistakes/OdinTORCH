@@ -51,10 +51,21 @@ main :: proc() {
     original := torch.ones([]i64{2}, .F64)
     cloned := torch.clone(original)
     defer torch.destroy(&cloned)
+    alias := original
     torch.destroy(&original)
     torch.destroy(&original)
     _, err := torch.try_reshape(original, []i64{2})
     if err == "" { panic("destroyed handle accepted") }
-    defer delete(err)
+    delete(err)
+    _, alias_err := torch.try_reshape(alias, []i64{2})
+    if alias_err == "" { panic("stale alias handle accepted") }
+    delete(alias_err)
+    torch.destroy(&alias)
     if torch.numel(cloned) != 2 { panic("independent handle invalidated") }
+
+    shared := torch.ones([]i64{2}, .F64)
+    retained := torch.retain(shared)
+    torch.destroy(&shared)
+    if torch.numel(retained) != 2 { panic("retained handle lost storage") }
+    torch.destroy(&retained)
 }

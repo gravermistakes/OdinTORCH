@@ -4,6 +4,27 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase D: Odin-owned tensor identity, semantics, and generation-checked ownership
+
+### Changes made
+
+- `core/core.odin`: created pure-Odin `odintorch:core` package (zero
+  LibTorch/Futhark/C++ dependencies) owning `Tensor_Id`/`Storage_Id`
+  generation-checked registries, `retain_tensor`/`release_tensor`, and
+  centralized semantic validation (`checked_numel`, `compute_c_strides`,
+  `broadcast_shapes`, `infer_reshape`, `normalize_axis`, `reduction_shape`,
+  `promote_dtypes`, `check_device`).
+- `torch/torch.odin`: wired `Tensor` through `core.Tensor_Id` and added
+  `retain(t)` so stale/aliased handles are detected and rejected via generation
+  checks without dereferencing freed native pointers (CI06).
+- `tests/contracts/odin/main.odin`: added stale-alias and `retain` contract
+  assertions to `odin_controls`.
+
+### Verified results
+
+- `perl tests/run.pl --backend c`: passed all comparator self-tests (13/13) and
+  backend checks (92/92, including `odin_controls` and contract suite 18/18).
+
 ## 2026-12-17 — Phase C: Perl-owned TAP verification architecture
 
 ### Changes made

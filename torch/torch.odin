@@ -7,6 +7,7 @@ package torch
 import "core:c"
 import "core:fmt"
 import "core:strings"
+import "odintorch:core"
 
 DType :: enum i32 {
 	F32 = 0,
@@ -26,9 +27,11 @@ Device :: struct {
 	index: i32,
 }
 
-// The zero value is invalid. Assignment aliases the handle. Use clone for
-// independent storage and a separately owned handle.
+// The zero value is invalid. Handles are generation-checked via odintorch:core:
+// destroying one alias invalidates stale copies safely. Use retain(t) to share
+// an owned handle or clone(t) for independent storage.
 Tensor :: struct {
+	id:     core.Tensor_Id,
 	handle: ^OT_Tensor,
 }
 
@@ -84,9 +87,47 @@ fail :: proc() -> ! {
 }
 
 @(private = "file")
+release_ot_tensor :: proc(h: rawptr) {
+	if h != nil {
+		ot_tensor_free(cast(^OT_Tensor)h)
+	}
+}
+
+@(private = "file")
+register_handle :: proc(handle: ^OT_Tensor) -> Tensor {
+	r := int(ot_tensor_rank(handle))
+	dims := make([]i64, max(r, 0), context.temp_allocator)
+	for i in 0 ..< r {
+		dims[i] = ot_tensor_dim(handle, c.size_t(i))
+	}
+	strides := core.compute_c_strides(dims)
+	defer delete(strides)
+	n := ot_tensor_numel(handle)
+	dt := core.DType(ot_tensor_dtype(handle))
+	dk := core.Device_Kind(ot_tensor_device_kind(handle))
+	di := ot_tensor_device_index(handle)
+	rg := ot_tensor_requires_grad(handle) != 0
+	leaf := ot_tensor_is_leaf(handle) != 0
+	sid := core.alloc_storage(
+		.LibTorch,
+		dt,
+		core.Device{kind = dk, index = di},
+		n,
+		nil,
+		rawptr(handle),
+		release_ot_tensor,
+	)
+	tid := core.register_tensor(sid, dims, strides, dt, core.Device{kind = dk, index = di}, .LibTorch, rg, leaf)
+	return Tensor{id = tid, handle = handle}
+}
+
+@(private = "file")
 handle_of :: proc(t: Tensor) -> ^OT_Tensor {
 	if t.handle == nil {
 		panic("OdinTORCH: use of an uninitialized or destroyed Tensor")
+	}
+	if _, ok := core.get_tensor(t.id); !ok {
+		panic("OdinTORCH: use of a stale or destroyed Tensor handle")
 	}
 	return t.handle
 }
@@ -96,7 +137,7 @@ wrap :: proc(handle: ^OT_Tensor) -> Tensor {
 	if handle == nil {
 		fail()
 	}
-	return Tensor{handle = handle}
+	return register_handle(handle)
 }
 
 @(private = "file")
@@ -633,17 +674,28 @@ grad :: proc(t: Tensor) -> (Tensor, bool) {
 		}
 		return Tensor{}, false
 	}
-	return Tensor{handle = handle}, true
+	return register_handle(handle), true
 }
 
-// Destruction ----------------------------------------------------------------
+// Destruction and retention --------------------------------------------------
 
-// destroy releases the native tensor. Repeated calls on the same variable are safe.
+// retain increments the generation-checked reference count for explicit sharing.
+retain :: proc(t: Tensor) -> Tensor {
+	_ = handle_of(t)
+	new_id, ok := core.retain_tensor(t.id)
+	if !ok {
+		panic("OdinTORCH: cannot retain a stale or destroyed Tensor")
+	}
+	return Tensor{id = new_id, handle = t.handle}
+}
+
+// destroy releases one ownership reference to the tensor. Repeated calls on the
+// same variable are safe, and stale aliases are invalidated via generation checks.
 destroy :: proc(t: ^Tensor) {
 	if t == nil || t.handle == nil {
 		return
 	}
-	ot_tensor_free(t.handle)
+	core.release_tensor(&t.id)
 	t.handle = nil
 }
 
@@ -657,13 +709,16 @@ try_wrap :: proc(handle: ^OT_Tensor) -> (Tensor, string) {
 	if handle == nil {
 		return Tensor{}, owned_error(native_error_string())
 	}
-	return Tensor{handle = handle}, ""
+	return register_handle(handle), ""
 }
 
 @(private = "file")
 try_handle_of :: proc(t: Tensor) -> (^OT_Tensor, string) {
 	if t.handle == nil {
 		return nil, owned_error("OdinTORCH: use of an uninitialized or destroyed Tensor")
+	}
+	if _, ok := core.get_tensor(t.id); !ok {
+		return nil, owned_error("OdinTORCH: use of a stale or destroyed Tensor handle")
 	}
 	return t.handle, ""
 }
