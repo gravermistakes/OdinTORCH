@@ -253,6 +253,22 @@ ot_tensor *tensor_from_typed_data(const T *data, const int64_t *shape,
     set_error("unknown C++ exception");                                        \
   }
 
+torch::Scalar integer_scalar_for(const torch::Tensor &t, int64_t value) {
+  switch (t.scalar_type()) {
+  case torch::kInt32:
+    return torch::Scalar(static_cast<int32_t>(value));
+  case torch::kInt64:
+    return torch::Scalar(value);
+  case torch::kFloat32:
+    return torch::Scalar(static_cast<float>(value));
+  case torch::kFloat64:
+    return torch::Scalar(static_cast<double>(value));
+  default:
+    throw std::invalid_argument(
+        "integer scalar operation requires F32, F64, I64 or I32 tensor");
+  }
+}
+
 } // namespace
 
 extern "C" {
@@ -722,6 +738,27 @@ ot_tensor *ot_tensor_div_scalar(const ot_tensor *a, double value) {
 ot_tensor *ot_tensor_pow_scalar(const ot_tensor *a, double exponent) {
   OT_BEGIN
   return wrap(value_of(a).pow(torch::Scalar(exponent)));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_add_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t + integer_scalar_for(t, value));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_sub_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t - integer_scalar_for(t, value));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_mul_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t * integer_scalar_for(t, value));
   OT_END(nullptr)
 }
 

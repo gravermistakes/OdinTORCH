@@ -527,6 +527,33 @@ op_scalar :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := false) 
 	return out_id, ""
 }
 
+op_scalar_i64 :: proc(a_id: Tensor_Id, scalar: i64, op: Binary_Op) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	if op != .Add && op != .Sub && op != .Mul {
+		return Tensor_Id{}, strings.clone("OdinTORCH: integer scalar operations support add, sub and mul")
+	}
+	out_id, err := prim_scalar_i64(a_id, scalar, op)
+	if err != "" { return Tensor_Id{}, err }
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		gop: Grad_Op
+		switch op {
+		case .Add: gop = .Add_Scalar
+		case .Sub: gop = .Sub_Scalar
+		case .Mul: gop = .Mul_Scalar
+		case .Div: gop = .Div_Scalar
+		}
+		node := make_grad_node(gop, out_id)
+		node.scalar = f64(f32(scalar)) if out_e.dtype == .F32 else f64(scalar)
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
 op_unary :: proc(a_id: Tensor_Id, op: Unary_Op) -> (Tensor_Id, string) {
 	a, aok := get_tensor(a_id)
 	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }

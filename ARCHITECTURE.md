@@ -95,7 +95,11 @@ until their own slot is released. Dead slots are reused through free lists
 with generation increments. `registry_configure_initial_capacities` selects
 deliberately small chunk capacities before first use for stress verification,
 `registry_memory_stats` reports chunk/entry counts and allocated bytes, and
-`registry_shutdown` releases all chunks. A provider storage may hold an opaque LibTorch
+`registry_shutdown` releases every remaining live tensor (consuming graph-held
+references and unlinking nodes), releases orphan storages, and then frees all
+chunks. Generation serials are monotonic and survive shutdown/configuration
+resets, so stale handles from an earlier registry epoch are rejected after
+reinitialization even when slot indices are reused. A provider storage may hold an opaque LibTorch
 wrapper: a heap-allocated `ot_tensor` containing one reference-counted
 `torch::Tensor`. Each provider tensor result, including a gradient created
 through Odin's graph, gets its own wrapper. Operations borrow input handles.
@@ -164,8 +168,13 @@ entry in `core/provider.odin`.
   tracking and leaf status from Odin's tensor registry. Use `reshape` with at
   most one inferred dimension (`-1`), `transpose`, `slice`, `index_select`,
   `to_dtype` or `to_device`.
-- Math includes tensor and scalar add/subtract/multiply/divide, `matmul`,
-  `pow_scalar`, `neg`, `abs`, `exp`, `log`, `sqrt`, `sin` and `cos`.
+- Math includes tensor and floating-scalar add/subtract/multiply/divide,
+  explicit integer-scalar `add_scalar_i64`/`sub_scalar_i64`/`mul_scalar_i64`,
+  `matmul`, `pow_scalar`, `neg`, `abs`, `exp`, `log`, `sqrt`, `sin` and `cos`.
+  Integer scalar operations preserve integer tensor dtype (I32 truncates the
+  scalar and add/sub/mul wrap; I64 uses exact wrapping arithmetic) and preserve
+  floating tensor dtype by converting the scalar to that floating dtype.
+  Floating scalar operations on integer tensors still promote to F32.
   Reduce with `sum_all`, `mean_all`, `min_all`, `max_all`, `sum_dim`,
   `mean_dim` or `argmax`. The dimension reductions accept `keepdim`.
 - Shape, broadcasting, axis, dtype and device validation is performed in Odin
@@ -253,6 +262,28 @@ or device-guard integration.
 Enabling GPU paths requires suitable hardware, a matching LibTorch build
 and verification recorded in `DEVELOPMENT_LOG.md`.
 
+## Kernel dispatch contract
+
+`Kernel_Provider_Ops` exposes `provider_id`, `capabilities` and a computational
+`execute` entry point. `Kernel_Request` carries a `Kernel_Op` (`Vector_Add`,
+`Saxpy`, `Row_Sum`, `Matmul`), raw input byte slices and dimensions, `alpha`,
+output shape, dtype and device. A kernel provider returns a `Kernel_Result`
+with independently reported actual metadata and owned `data` bytes; it never
+creates registry tensors or storage. `kernel_dispatch` validates the provider
+id, kernel capability, request counts and dimensions, calls `execute`, then
+validates result metadata and byte count against the request before handing
+bytes to Odin. `register_kernel_provider` requires a non-null `execute`.
+
+Generic Odin operations `core.op_kernel_vector_add`, `op_kernel_saxpy`,
+`op_kernel_row_sum` and `op_kernel_matmul` traverse this contract, create the
+output tensor through the storage provider of the input tensors, and attach
+Odin-owned gradient nodes, so differentiation stays in Odin. The independent
+minimal provider in `providers/minimal_kernel` registers `minimal_vector_add`
+with only F32 `Vector_Add`, no storage callbacks and no tensor framework.
+Futhark registers `execute = futhark_execute_kernel`; its slice wrappers and
+tensor adapters dispatch through `core.kernel_dispatch` and the generic
+`op_kernel_*` operations.
+
 ## Futhark integration
 
 `scripts/build.sh` generates a C library from `kernels/vector_ops.fut` using
@@ -280,7 +311,11 @@ versioned binary-framed protocol over bounded non-blocking pipes, and enforce
 an `OT_FUTHARK_TIMEOUT_MS` monotonic deadline (default 10000 ms, bounded
 1..600000 ms). Every `waitpid` result is checked (including EINTR/NOHANG
 handling); on timeout or protocol failure the worker receives SIGKILL and is
-reaped deterministically, and all pipe descriptors are closed. OOM aborts,
+reaped deterministically, and all pipe descriptors are closed. Futhark
+ignores SIGPIPE before worker execution and marks all four worker pipe
+endpoints close-on-exec immediately after creation, so a worker dying during
+request transmission yields a contained EPIPE error without killing the
+parent and concurrent workers inherit no peer pipe descriptors. OOM aborts,
 crashes, signals, short writes or timeouts become an owned error beginning
 `Futhark: isolated worker ...`. Each kernel and adapter has a recoverable
 `try_*` form returning that error; normal wrappers panic with the contained
@@ -292,14 +327,16 @@ storage capabilities and is not a tensor storage backend. Future BLAS, LAPACK,
 ROCm and CUDA integrations can use the same kernel-provider contract without
 implementing artificial tensor storage.
 
-Tensor adapters copy F32 data into Odin slices, then into Futhark arrays,
-copy results back through Odin slices into new tensors, and release
-intermediate buffers. They validate dtype, rank, shape, provider and device in
-Odin, then record Odin-owned graph nodes (`op_futhark_add_result`,
-`op_futhark_saxpy_result`, `op_futhark_row_sum_result`,
-`op_futhark_matmul_result`) on whichever provider owns the input tensors.
-Tracked `Native_CPU` and `LibTorch` tensors therefore differentiate through
-the same Odin graph; no provider autograd connection crosses the boundary.
+Tensor adapters validate dtype, rank, shape, provider and device in Odin, then
+call `core.op_kernel_vector_add`/`op_kernel_saxpy`/`op_kernel_row_sum`/
+`op_kernel_matmul`. Those generic operations dispatch through
+`core.kernel_dispatch` to Futhark's raw-byte kernel executor, validate the
+returned metadata, create output storage through the input tensor provider,
+and attach Odin-owned gradient nodes (`op_kernel_vector_add`,
+`op_kernel_saxpy`, `op_kernel_row_sum`, `op_kernel_matmul`). Tracked
+`Native_CPU` and `LibTorch` tensors therefore differentiate through the same
+Odin graph; no provider autograd connection crosses the boundary. Legacy
+`op_futhark_*_result` helpers remain compatible wrappers.
 
 Pair `create_context()` with `destroy_context(&ctx)`. Futhark 0.30.1 keeps
 its config in use until context destruction, so the wrapper frees the
@@ -337,16 +374,19 @@ string with `libc.free` inside the worker.
   native provider parity, Odin-owned semantic validation, containment across
   all Futhark paths under OOM injection, inventory integrity, provider
   capabilities and documentation accuracy.
-- **Adversarial regression suite** (`tests/adversarial/run.pl`): six
-  Perl-controlled subtests establish the OT-001..OT-005 corrections and
-  capability separation independently: native integer boundary/overflow probes
-  on both providers, chunked registry pointer-stability and memory diagnostics
-  under small initial capacities, faulty-provider actual-output mismatch
-  rejection plus layout operations, worker timeout/cleanup/multithreaded
-  containment probes and a source assertion that Futhark uses no in-process
-  fork, malformed observation tokens and exact integer comparison, and
-  storage/kernel capability registration. `tests/run.pl` invokes this suite
-  as its final subtest.
+- **Adversarial regression suite** (`tests/adversarial/run.pl`): nine
+  Perl-controlled subtests establish the OT-001..OT-005 corrections and the
+  later hardening independently: native integer boundary/overflow probes on
+  both providers, chunked registry pointer-stability plus live-resource
+  shutdown cleanup and stale-handle rejection across reinitialization,
+  faulty-provider actual-output mismatch rejection plus layout operations,
+  worker timeout/cleanup/multithreaded containment probes and a source
+  assertion that Futhark uses no in-process fork, malformed observation tokens
+  and exact integer comparison, storage/kernel capability registration,
+  kernel dispatch with the minimal independent provider and generic Odin
+  differentiation, explicit integer scalar precision/parity on Native_CPU and
+  LibTorch, and worker SIGPIPE survival plus concurrent descriptor isolation.
+  `tests/run.pl` invokes this suite as its final subtest.
 
 The comparison is reproducible because inputs and operation order are
 hard-coded identically in both test files. It is not a fuzz or property test

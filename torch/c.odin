@@ -75,6 +75,9 @@ foreign odintorch {
 	ot_tensor_mul_scalar :: proc(a: ^OT_Tensor, value: f64) -> ^OT_Tensor ---
 	ot_tensor_div_scalar :: proc(a: ^OT_Tensor, value: f64) -> ^OT_Tensor ---
 	ot_tensor_pow_scalar :: proc(a: ^OT_Tensor, exponent: f64) -> ^OT_Tensor ---
+	ot_tensor_add_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
+	ot_tensor_sub_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
+	ot_tensor_mul_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
 	ot_tensor_neg :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_abs :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_exp :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---

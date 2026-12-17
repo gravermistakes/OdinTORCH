@@ -33,6 +33,11 @@ Exec_Op :: enum {
 	Argmax,
 }
 
+Scalar_Kind :: enum {
+	Float,
+	Integer,
+}
+
 Exec_Request :: struct {
 	op:          Exec_Op,
 	backend:     Backend_Kind,
@@ -44,6 +49,8 @@ Exec_Request :: struct {
 	out_dtype:   DType,
 	out_device:  Device,
 	scalar:      f64,
+	scalar_kind: Scalar_Kind,
+	scalar_i64:  i64,
 	axis:        i64,
 	dim0:        i64,
 	dim1:        i64,

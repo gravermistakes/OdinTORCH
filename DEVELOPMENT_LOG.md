@@ -4,6 +4,77 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Kernel dispatch contract, minimal provider, worker edges, integer scalar promotion and registry shutdown
+
+### Changes made
+
+- **Failing tests first (`6232796`):** added `kernel_provider_probe`,
+  `scalar_promotion_probe`, extended `registry_probe` and
+  `containment_probe`, and updated `tests/adversarial/run.pl`. The baseline
+  failed as expected: OT-002 shutdown leaked and aliased stale handles, kernel
+  and scalar probes failed to build due to missing contracts/API, and worker
+  checks reported `SIGPIPE_HANDLED=0` plus inherited peer pipe descriptors.
+  Probe gradient calls use explicit same-shape gradient seeds because backward
+  on non-scalar outputs requires a seed.
+- **Kernel execution contract (`core/provider.odin`, `core/ops.odin`,
+  `core/autograd.odin`):** `Kernel_Provider_Ops` now requires non-null
+  `execute`; `Kernel_Request`/`Kernel_Result` define raw-byte input execution
+  with independently reported result metadata and owned data bytes;
+  `kernel_dispatch` validates provider id, capability, request counts and
+  dimensions, executes, validates actual result metadata and byte count, and
+  destroys the result. Generic `op_kernel_vector_add`/`saxpy`/`row_sum`/
+  `matmul` create output storage through the input tensor provider and attach
+  Odin-owned gradient nodes; `create_f32_from_bytes` creates validated output
+  storage.
+- **Minimal independent provider (`providers/minimal_kernel/main.odin`):**
+  registers `minimal_vector_add` with only F32 `Vector_Add`, no storage
+  callbacks and no tensor framework. Probe demonstrates registration,
+  capability selection, direct dispatch, validation failure rejection and
+  Odin-owned gradients on Native_CPU and LibTorch.
+- **Futhark migration and worker hardening (`futhark/futhark.odin`):**
+  `futhark_kernel_ops` sets `futhark_execute_kernel`; slice and tensor paths
+  dispatch through `core.kernel_dispatch` and generic `op_kernel_*` operations
+  with validated output storage and Odin gradients. `isolated_execute` ignores
+  SIGPIPE before communication, and all four worker pipe FDs receive
+  `FD_CLOEXEC` immediately after creation. Worker probes verify parent survival
+  with contained `Futhark: isolated worker ...` error after worker death during
+  transmission, and concurrent workers observe no peer descriptors.
+- **Integer scalar promotion (`core/provider.odin`, `core/ops.odin`,
+  `core/autograd.odin`, `core/native_provider.odin`, `torch/*`,
+  `bridge/*`):** added `Scalar_Kind`/`scalar_i64`, `prim_scalar_i64`,
+  `op_scalar_i64`, public `add_scalar_i64`/`sub_scalar_i64`/`mul_scalar_i64`,
+  native exact integer paths, and explicit scalar casts in the LibTorch bridge
+  (`ot_tensor_{add,sub,mul}_scalar_i64`). Integer tensors preserve dtype with
+  I32 scalar truncation and wrapping arithmetic; floating tensors convert the
+  scalar to their dtype; floating scalar with integer tensor remains F32.
+  Probe checks exact I64 values above 2^53, I64/I32 wrapping overflow, F32/F64
+  scalar rounding, dtype preservation and gradients with parity across
+  Native_CPU and LibTorch.
+- **Registry shutdown and stale handles (`core/core.odin`):** `registry_shutdown`
+  releases all remaining live tensors (consuming graph-held references and
+  unlinking nodes), releases remaining orphan storages including native/owned
+  resources, then frees chunks and free lists. Monotonic tensor/storage
+  generation serials survive shutdown and reinitialization so stale handles
+  fail even when slot indices are reused. Probe verifies live graph cleanup,
+  tracking-allocator memory return, reinit index reuse, stale tensor/storage
+  rejection and harmless stale release.
+- **Documentation:** README, ARCHITECTURE, DECISIONS (ADR-015), ROADMAP, AGENTS
+  and this log describe the implemented contracts and verified behavior.
+
+### Verified results
+
+- `perl tests/adversarial/run.pl`: **exit 0, 9/9 subtests**, including kernel
+  dispatch/minimal provider (`KERNEL_PROVIDER_PROBE_OK`), integer scalar
+  precision/parity (`SCALAR_PROMOTION_PROBE_OK`), registry shutdown/stale
+  handles (`REGISTRY_PROBE_OK`), and worker SIGPIPE/descriptor isolation
+  (11/11).
+- `perl tests/convergence/run.pl`: **exit 0, 7/7 requirements**, including
+  documentation reconciliation after these updates.
+- `perl tests/run.pl --backend all`: **exit 0, 8/8 top-level TAP subtests**,
+  covering comparator self-tests, inventories, Futhark `c` and `multicore`,
+  Native_CPU without LibTorch/Futhark, differential provider equivalence,
+  convergence and the nine-subtest adversarial suite.
+
 ## 2026-12-17 — Adversarial corrections OT-001..OT-005 and provider capability split
 
 ### Changes made

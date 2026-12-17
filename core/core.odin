@@ -96,6 +96,8 @@ Registry :: struct {
 	storage_count:       int,
 	tensor_chunk_size:   int,
 	storage_chunk_size:  int,
+	tensor_generation:   u64,
+	storage_generation:  u64,
 	configured:          bool,
 }
 
@@ -337,6 +339,18 @@ registry_chunk_size :: proc(registry_size: ^int) -> int {
 	return registry_size^
 }
 
+// Generations come from a monotonic registry serial that survives shutdown, so
+// a handle from an earlier registry epoch can never alias a new entry even if
+// slot indices are reused after reinitialization.
+@(private = "file")
+next_registry_generation :: proc(counter: ^u64) -> u64 {
+	counter^ += 1
+	if counter^ == 0 {
+		counter^ = 1
+	}
+	return counter^
+}
+
 @(private = "file")
 tensor_entry_at :: proc(index: u32) -> ^Tensor_Entry {
 	chunk_size := registry_chunk_size(&g_registry.tensor_chunk_size)
@@ -415,10 +429,7 @@ alloc_storage :: proc(
 ) -> Storage_Id {
 	idx := allocate_storage_slot()
 	entry := storage_entry_at(idx)
-	entry.generation += 1
-	if entry.generation == 0 {
-		entry.generation = 1
-	}
+	entry.generation = next_registry_generation(&g_registry.storage_generation)
 	entry.alive = true
 	entry.ref_count = 1
 	entry.backend = backend
@@ -460,10 +471,7 @@ release_storage :: proc(sid: Storage_Id) {
 		entry.release_native = nil
 		entry.raw_bytes = nil
 		entry.alive = false
-		entry.generation += 1
-		if entry.generation == 0 {
-			entry.generation = 1
-		}
+		entry.generation = next_registry_generation(&g_registry.storage_generation)
 		append(&g_registry.storage_free, sid.index)
 	}
 }
@@ -497,10 +505,7 @@ register_tensor :: proc(
 
 	idx := allocate_tensor_slot()
 	entry := tensor_entry_at(idx)
-	entry.generation += 1
-	if entry.generation == 0 {
-		entry.generation = 1
-	}
+	entry.generation = next_registry_generation(&g_registry.tensor_generation)
 	entry.alive = true
 	entry.ref_count = 1
 	entry.storage = storage
@@ -564,10 +569,7 @@ release_tensor :: proc(id: ^Tensor_Id) {
 		entry.shape = nil
 		entry.strides = nil
 		entry.alive = false
-		entry.generation += 1
-		if entry.generation == 0 {
-			entry.generation = 1
-		}
+		entry.generation = next_registry_generation(&g_registry.tensor_generation)
 		append(&g_registry.tensor_free, idx)
 	}
 }
@@ -623,7 +625,53 @@ registry_memory_stats :: proc() -> Registry_Memory_Stats {
 	return stats
 }
 
+// Release every remaining live resource before freeing registry chunks. This
+// intentionally works even when callers still hold graph references: repeated
+// release_tensor calls consume graph-held references and unlink nodes until all
+// tensors are gone, then orphan storages are released. Registry generation
+// serials survive shutdown so stale handles remain invalid after reinit.
 registry_shutdown :: proc() {
+	tensor_generation := g_registry.tensor_generation
+	storage_generation := g_registry.storage_generation
+
+	for {
+		found := false
+		tid: Tensor_Id
+		chunk_size := registry_chunk_size(&g_registry.tensor_chunk_size)
+		find_tensor: for chunk, ci in g_registry.tensor_chunks {
+			for &entry, ei in chunk.entries {
+				if entry.alive {
+					tid = Tensor_Id{index = u32(ci * chunk_size + ei), generation = entry.generation}
+					found = true
+					break find_tensor
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		release_tensor(&tid)
+	}
+
+	for {
+		found := false
+		sid: Storage_Id
+		chunk_size := registry_chunk_size(&g_registry.storage_chunk_size)
+		find_storage: for chunk, ci in g_registry.storage_chunks {
+			for &entry, ei in chunk.entries {
+				if entry.alive {
+					sid = Storage_Id{index = u32(ci * chunk_size + ei), generation = entry.generation}
+					found = true
+					break find_storage
+				}
+			}
+		}
+		if !found {
+			break
+		}
+		release_storage(sid)
+	}
+
 	for chunk in g_registry.tensor_chunks {
 		delete(chunk.entries)
 		free(chunk)
@@ -636,7 +684,10 @@ registry_shutdown :: proc() {
 	delete(g_registry.storage_chunks)
 	delete(g_registry.tensor_free)
 	delete(g_registry.storage_free)
-	g_registry = Registry{}
+	g_registry = Registry{
+		tensor_generation = tensor_generation,
+		storage_generation = storage_generation,
+	}
 }
 
 @(private = "file")

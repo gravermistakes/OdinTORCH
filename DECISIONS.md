@@ -445,3 +445,65 @@ acceptance from actual output ownership; Futhark containment has bounded
 deadlines and deterministic cleanup; observation parsing and integer
 comparison are exact; and kernel-only providers have a first-class contract
 independently of tensor storage.
+
+## ADR-015: Kernel execution contract, worker edge hardening, integer scalar promotion and registry shutdown
+
+**Status:** Accepted 2026-12-17. Extends ADR-002, ADR-012, ADR-014.
+
+**Context.** ADR-014 separated kernel capabilities from tensor storage
+capabilities but `Kernel_Provider_Ops` still only registered capability
+metadata and exposed no execution entry point. Futhark adapters continued to
+copy data and record Futhark-specific result helpers outside a common dispatch
+contract. Futhark worker transmission did not explicitly ignore SIGPIPE and
+inherited pipe endpoints lacked close-on-exec, so a worker terminating during
+transmission or concurrent worker creation could terminate the parent or leak
+peer descriptors. Integer tensor/scalar arithmetic had no explicit exact
+integer scalar path, and `registry_shutdown` freed chunks while live tensors
+and graph references still held provider storages and owned allocations.
+
+**Decision.**
+- **Kernel execution contract:** `Kernel_Provider_Ops` carries `provider_id`,
+  capabilities and `execute`. `Kernel_Request` contains `Kernel_Op`
+  (`Vector_Add`, `Saxpy`, `Row_Sum`, `Matmul`), raw input byte slices and
+  dimensions, alpha, output shape/dtype/device. `Kernel_Result` contains
+  independently reported actual metadata and owned `data` bytes.
+  `kernel_dispatch` validates provider id, capability, request counts and
+  dimensions, invokes `execute`, validates result metadata and byte count
+  against the request, copies result bytes to an owned slice, and destroys the
+  result. `register_kernel_provider` rejects a null `execute`. Generic Odin
+  operations `core.op_kernel_vector_add`/`saxpy`/`row_sum`/`matmul` dispatch
+  through this contract, create output tensors through the input storage
+  provider, and attach Odin-owned gradient nodes. A minimal independent
+  provider in `providers/minimal_kernel` registers `minimal_vector_add` with
+  only F32 `Vector_Add` and no storage callbacks. Futhark implements
+  `futhark_execute_kernel` and its slice and tensor adapters execute beneath
+  the common dispatch contract.
+- **Worker transmission and descriptor isolation:** `isolated_execute`
+  establishes SIGPIPE ignore before worker communication. All four request and
+  response pipe endpoints receive `FD_CLOEXEC` immediately after creation.
+  Failing probes verify parent survival when the worker dies mid-transmission,
+  contained errors, and that concurrent workers observe no peer descriptors.
+- **Explicit integer scalar semantics:** public `add_scalar_i64`,
+  `sub_scalar_i64` and `mul_scalar_i64` preserve integer tensor dtype, cast
+  the scalar to I32 when needed, and use wrapping add/sub/mul; floating
+  tensors preserve their dtype with the scalar converted to that floating
+  dtype. Floating scalar operations on integer tensors still promote to F32.
+  Native_CPU uses exact integer paths; the LibTorch bridge explicitly casts
+  the scalar to the tensor dtype before ATen arithmetic. Precision and provider
+  parity are checked against independently written expected observations.
+- **Registry shutdown cleanup and stale handles:** `registry_shutdown`
+  repeatedly releases all remaining live tensors (consuming graph-held
+  references and unlinking nodes), then releases remaining orphan storages
+  with their native/owned resources, and finally frees chunks and free lists.
+  Monotonic registry generation serials survive shutdown and
+  reinitialization, so stale tensor and storage handles are rejected even
+  when slot indices are reused. Tracking-allocator probes verify memory return
+  and stale-handle behavior.
+
+**Consequences.** Kernel providers now execute real computation through one
+validated contract rather than only advertising capabilities. Futhark remains
+kernel-only while executing beneath that contract. Worker failures during
+transmission and concurrent spawns are contained and isolated. Integer scalar
+precision is explicit and identical across Native_CPU and LibTorch. Registry
+shutdown is deterministic and stale handles cannot alias new entries.
+`tests/adversarial/run.pl` covers these behaviors as nine subtests.

@@ -344,7 +344,48 @@ prim_scalar :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := false
 		out_dtype   = out_dtype,
 		out_device  = a.device,
 		scalar      = scalar,
+		scalar_kind = .Float,
 		is_pow      = is_pow,
+		binary_op   = op,
+	}
+	tid, err := provider_execute(&req)
+	if err != "" { return Tensor_Id{}, err }
+	if verr := validate_result_contract(tid, a.backend, a.shape, out_strides, 0, out_dtype, a.device); verr != "" {
+		r := tid
+		release_tensor(&r)
+		return Tensor_Id{}, verr
+	}
+	return tid, ""
+}
+
+// Exact integer scalar operation. Semantics:
+// - Integer tensor with integer scalar keeps the tensor dtype; the scalar is
+//   truncated to I32 when needed, and add/sub/mul wrap two's complement.
+// - Floating tensor with integer scalar keeps the tensor dtype; the scalar is
+//   converted to the tensor's floating dtype before arithmetic.
+// Floating scalar operations remain in prim_scalar: integer tensors promote to
+// F32 for floating scalars, matching the weak-float-scalar rule.
+prim_scalar_i64 :: proc(a_id: Tensor_Id, scalar: i64, op: Binary_Op) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	if dterr := check_dtype(a.dtype); dterr != "" { return Tensor_Id{}, dterr }
+	if op != .Add && op != .Sub && op != .Mul {
+		return Tensor_Id{}, strings.clone("OdinTORCH: integer scalar operations support add, sub and mul")
+	}
+	out_dtype := a.dtype
+	out_strides := compute_c_strides(a.shape)
+	defer delete(out_strides)
+	req := Exec_Request{
+		op          = .Scalar,
+		backend     = a.backend,
+		inputs      = [2]Tensor_Id{a_id, {}},
+		out_shape   = a.shape,
+		out_strides = out_strides,
+		out_offset  = 0,
+		out_dtype   = out_dtype,
+		out_device  = a.device,
+		scalar_kind = .Integer,
+		scalar_i64  = scalar,
 		binary_op   = op,
 	}
 	tid, err := provider_execute(&req)

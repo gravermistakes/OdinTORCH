@@ -393,6 +393,21 @@ div_scalar :: proc(a: Tensor, value: f64) -> Tensor {
 	return wrap_id(tid, err)
 }
 
+add_scalar_i64 :: proc(a: Tensor, value: i64) -> Tensor {
+	tid, err := core.op_scalar_i64(a.id, value, .Add)
+	return wrap_id(tid, err)
+}
+
+sub_scalar_i64 :: proc(a: Tensor, value: i64) -> Tensor {
+	tid, err := core.op_scalar_i64(a.id, value, .Sub)
+	return wrap_id(tid, err)
+}
+
+mul_scalar_i64 :: proc(a: Tensor, value: i64) -> Tensor {
+	tid, err := core.op_scalar_i64(a.id, value, .Mul)
+	return wrap_id(tid, err)
+}
+
 pow_scalar :: proc(a: Tensor, exponent: f64) -> Tensor {
 	tid, err := core.op_scalar(a.id, exponent, .Mul, true)
 	return wrap_id(tid, err)

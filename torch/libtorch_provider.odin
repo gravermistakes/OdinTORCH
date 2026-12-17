@@ -174,6 +174,16 @@ libtorch_execute :: proc(req: ^core.Exec_Request) -> (core.Tensor_Id, string) {
 		if !aok { return core.Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
 		ah, herr := libtorch_handle_of(a)
 		if herr != "" { return core.Tensor_Id{}, herr }
+		if req.scalar_kind == .Integer {
+			h: ^OT_Tensor = nil
+			switch req.binary_op {
+			case .Add: h = ot_tensor_add_scalar_i64(ah, req.scalar_i64)
+			case .Sub: h = ot_tensor_sub_scalar_i64(ah, req.scalar_i64)
+			case .Mul: h = ot_tensor_mul_scalar_i64(ah, req.scalar_i64)
+			case .Div: return core.Tensor_Id{}, strings.clone("OdinTORCH: integer scalar division is not supported")
+			}
+			return libtorch_register(h, req)
+		}
 		temp: ^OT_Tensor = nil
 		if a.dtype != req.out_dtype {
 			temp = ot_tensor_to_dtype(ah, i32(req.out_dtype))

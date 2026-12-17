@@ -103,12 +103,20 @@ The architectural convergence work merged from `main` (through Raccoon's
   malformed, duplicate, missing or unexpected results. `Observations.pm`
   lexically validates numeric tokens before conversion and owns exact
   canonical-string integer comparison; `tests/adversarial/run.pl` covers
-  OT-001..OT-005 and capability separation.
+  OT-001..OT-005, kernel dispatch, scalar promotion, shutdown cleanup and
+  worker transmission isolation.
 - **Provider abstraction:** storage capabilities (`Storage_Capabilities`) are
-  separate from computational kernel capabilities (`Kernel_Capabilities`).
-  `Native_CPU`, LibTorch and Futhark use these contracts; Futhark registers as
-  a kernel-only provider through `register_kernel_provider` without storage
-  callbacks, and future BLAS/LAPACK/ROCm/CUDA integrations can do the same.
+  separate from computational kernel capabilities (`Kernel_Capabilities`), and
+  `Kernel_Provider_Ops` now executes raw-byte `Kernel_Request`s returning owned
+  `Kernel_Result`s through validated `core.kernel_dispatch`. Futhark executes
+  beneath this contract; the independent `providers/minimal_kernel` provider
+  demonstrates kernel-only F32 `Vector_Add` without storage. Generic Odin
+  `op_kernel_*` operations create outputs through tensor providers and attach
+  Odin-owned gradients.
+- **Integer scalar promotion:** `add_scalar_i64`/`sub_scalar_i64`/
+  `mul_scalar_i64` preserve tensor dtype with wrapping integer arithmetic
+  (I32 scalar truncation, exact I64) and floating scalar conversion for float
+  tensors; Native_CPU and LibTorch must match independently specified values.
 - **Documentation accuracy:** `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`,
   `ROADMAP.md`, `AGENTS.md` and `DEVELOPMENT_LOG.md` describe the implemented
   behavior and verified results.
@@ -156,8 +164,11 @@ perl tests/convergence/run.pl
   (`OT_FUTHARK_TIMEOUT_MS`), checked `waitpid`, kill/reap on timeout and closed
   pipes. Worker fault shims detect `OT_FUTHARK_WORKER_PROCESS=1`.
 - **Registry**: never replace chunked stable storage with a flat dynamic array
-  plus reserve; entry pointers must survive growth. Release chunks in
-  `registry_shutdown`.
+  plus reserve; entry pointers must survive growth. `registry_shutdown` must
+  release remaining live tensors/graph references and orphan storages before
+  freeing chunks, and generation serials must survive reinitialization so
+  stale handles are rejected. Futhark worker execution must keep SIGPIPE
+  ignored and all worker pipe FDs close-on-exec.
 - **Observations**: never coerce tokens with `0 + $_` before lexical validation;
   integer observations must compare as exact canonical decimal strings.
 - **Odin keywords**: `cast` is a keyword; do not use it as a variable name.

@@ -727,6 +727,50 @@ native_scalar_op :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := 
 	return native_scalar_op_with_dtype(a_id, scalar, op, is_pow, a.dtype)
 }
 
+// Exact integer scalar path: no f64 conversion for integer tensors. Integer
+// scalars truncate to the output integer dtype and wrap; floating tensors
+// convert the scalar to their own floating dtype.
+native_scalar_op_i64_with_dtype :: proc(a_id: Tensor_Id, scalar: i64, op: Binary_Op, out_dtype: DType) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	out_id, aerr := native_alloc_tensor(a.shape, out_dtype, false, a.device)
+	if aerr != "" { return Tensor_Id{}, aerr }
+	out_e, _ := get_tensor(out_id)
+	out_s, _ := get_storage(out_e.storage)
+	sa, _ := get_storage(a.storage)
+	n, _ := checked_numel(a.shape)
+	if is_integer_dtype(out_dtype) {
+		scalar_value := i64(i32(scalar)) if out_dtype == .I32 else scalar
+		for i in 0 ..< n {
+			ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
+			va := read_integer_elem(sa, ia)
+			res: i64
+			switch op {
+			case .Add: res = wrap_add64(va, scalar_value)
+			case .Sub: res = wrap_sub64(va, scalar_value)
+			case .Mul: res = wrap_mul64(va, scalar_value)
+			case .Div: res = 0
+			}
+			write_elem_i64(out_s, i, res)
+		}
+	} else {
+		scalar_value := f64(f32(scalar)) if out_dtype == .F32 else f64(scalar)
+		for i in 0 ..< n {
+			ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
+			va := read_elem_f64(sa, ia)
+			res: f64
+			switch op {
+			case .Add: res = va + scalar_value
+			case .Sub: res = va - scalar_value
+			case .Mul: res = va * scalar_value
+			case .Div: res = va / scalar_value
+			}
+			write_elem_f64(out_s, i, res)
+		}
+	}
+	return out_id, ""
+}
+
 native_unary :: proc(a_id: Tensor_Id, op: Unary_Op) -> (Tensor_Id, string) {
 	a, aok := get_tensor(a_id)
 	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
@@ -1190,6 +1234,9 @@ native_execute :: proc(req: ^Exec_Request) -> (Tensor_Id, string) {
 	case .Binary:
 		return native_binary(req.inputs[0], req.inputs[1], req.binary_op)
 	case .Scalar:
+		if req.scalar_kind == .Integer {
+			return native_scalar_op_i64_with_dtype(req.inputs[0], req.scalar_i64, req.binary_op, req.out_dtype)
+		}
 		return native_scalar_op_with_dtype(req.inputs[0], req.scalar, req.binary_op, req.is_pow, req.out_dtype)
 	case .Unary:
 		return native_unary(req.inputs[0], req.unary_op)
