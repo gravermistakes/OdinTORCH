@@ -65,23 +65,44 @@ authority over mathematical correctness or OdinTORCH's internal architecture.
 14. Documentation must distinguish implemented, verified, experimental, and
     proposed capabilities.
 
-## Baseline state (main @ e492aa6, 2026-12-17)
+## Current verified state (2026-12-17)
 
 Tested environment: Linux x86-64, no GPU attached. Toolchain: LibTorch and
 PyTorch 2.7.1+cpu (C++11 ABI), Odin `dev-2026-12`, Futhark 0.30.1, CMake,
 GCC, Clang, Perl 5.36.
 
-Baseline verification before architectural convergence:
+The architectural convergence work merged from `main` (through Raccoon's
+`44e305b`) is implemented and verified in seven areas:
 
-- Numerical comparisons: 38/38 on both Futhark `c` and `multicore` backends.
-- CTest: 2/2 (`c_abi_smoke`, `c_finite_comparison`).
-- Contract suite (`tests/contracts/run.sh all`): 17/18 (`smoke_comparator`
-  fails on NaN comparison in `bridge/tests/smoke.c`).
-- Architectural convergence in progress on `raccoon/next-cpu-slice` to establish
-  Odin-owned tensor identity, generation-checked ownership, provider
-  interchangeability (including a pure Odin CPU reference provider),
-  Odin-owned reverse-mode differentiation, Perl-owned TAP verification, and
-  fixes for CI01–CI07.
+- **Unified differentiation:** Odin owns differentiation semantics for
+  `Native_CPU` and `LibTorch`; LibTorch creates tensors without autograd state
+  and implements only primitive operations beneath `core/provider.odin`.
+- **Public API parity:** every public metadata, creation, layout, math,
+  autograd and recoverable operation dispatches through the active provider's
+  core primitives. Extended backward operations, explicit seeds and gradient
+  lifecycle run on both providers.
+- **Semantic ownership:** shape, dtype, layout, broadcasting and device
+  semantics are validated and recorded in Odin before provider execution;
+  providers return to the requested output contract.
+- **Futhark containment:** all four kernels and all four tensor adapters run
+  in disposable worker processes; `try_*` returns contained errors and normal
+  wrappers panic with them.
+- **Verification integrity:** `tests/run.pl` uses independently specified
+  38-entry oracle and 30-entry native observation inventories and rejects
+  malformed, duplicate, missing or unexpected results.
+- **Provider abstraction:** `Native_CPU`, LibTorch and Futhark capabilities
+  are exposed through the Odin execution contract and kernel capability
+  description rather than separate policy frameworks.
+- **Documentation accuracy:** `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`,
+  `ROADMAP.md`, `AGENTS.md` and `DEVELOPMENT_LOG.md` describe the implemented
+  behavior and verified results.
+
+Verified entry points:
+
+- `perl tests/run.pl --backend all` — full TAP suite, including comparator
+  self-tests, inventories, Futhark `c` and `multicore`, native provider,
+  differential equivalence and convergence regression subtest.
+- `perl tests/convergence/run.pl` — focused requirements 1–7 suite.
 
 ## Build and checks
 
@@ -98,10 +119,11 @@ FUTHARK_BACKEND=multicore ./scripts/test.sh
 tests/contracts/run.sh all
 ```
 
-Once the Perl verification suite is in place, the primary entry point is:
+The primary verification entry points are:
 
 ```bash
 perl tests/run.pl --backend all
+perl tests/convergence/run.pl
 ```
 
 ## Conventions and pitfalls

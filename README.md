@@ -11,12 +11,12 @@ replaceable acceleration providers alongside a pure-Odin CPU reference provider.
 | Area | Available operations |
 | --- | --- |
 | Core & Ownership | Generation-checked `Tensor_Id`/`Storage_Id` registry, `retain`/`destroy`, centralized shape/stride/broadcast/axis/dtype validation |
-| Providers | Pure Odin `Native_CPU` (runs without LibTorch or Futhark), `LibTorch` (C ABI v1), Futhark (`c` and `multicore` CPU backends, plus subprocess containment) |
+| Providers | Pure Odin `Native_CPU` (runs without LibTorch or Futhark), `LibTorch` (C ABI v1 primitive provider), Futhark (`c` and `multicore` CPU backends with process containment on all supported Futhark paths) |
 | Tensors | F32, F64, I64 and I32 creation, metadata, typed copies and scalar access |
 | Layout and indexing | Clone, detach, reshape, transpose, contiguous layout, dtype conversion, slicing and index selection |
 | Math | Tensor and scalar arithmetic, matrix multiplication, unary functions, sums, means, global min/max and per-dimension argmax (including rank-0 scalar dims) |
-| Autograd | Odin-owned reverse-mode graph (plus LibTorch provider autograd), implicit/explicit gradients, `retain_graph`, `create_graph` (higher-order `exp(x)` and `x^3`), `retain_grad`, `zero_grad`, `clear_grad`, `no_grad`, and Futhark-backed differentiation on `Native_CPU` |
-| Error handling | Panicking wrappers and recoverable `try_*` operations |
+| Autograd | Odin-owned reverse-mode graph across `Native_CPU` and `LibTorch`, with no public delegation to LibTorch autograd; implicit/explicit same-provider gradient seeds, `retain_graph`, `create_graph` (higher-order `exp(x)` and `x^3`), `retain_grad`, `zero_grad`, `clear_grad`, `no_grad`, and Futhark-backed tracked tensor adapters |
+| Error handling | Panicking wrappers and recoverable `try_*` operations for tensors and all Futhark kernels/adapters |
 
 Only CPU device index 0 is available. CUDA and ROCm requests fail explicitly
 with no CPU fallback.
@@ -24,9 +24,10 @@ with no CPU fallback.
 ## Build and test
 
 Primary Perl-controlled TAP verification entry point (runs comparator
-self-tests, Futhark `c` and `multicore`, pure-Odin `native` without
-LibTorch/Futhark, differential provider equivalence, analytical math,
-metamorphic invariants, CTest, contract suite, and OOM fault injection):
+self-tests, independently specified observation inventories, Futhark `c` and
+`multicore`, pure-Odin `native` without LibTorch/Futhark, differential provider
+equivalence, analytical math, metamorphic invariants, CTest, contract suite,
+OOM fault injection, and the architectural convergence regression suite):
 
 ```bash
 export LIBTORCH_ROOT=/path/to/libtorch
@@ -35,6 +36,7 @@ export FUTHARK=/path/to/futhark
 export PYTHON=/path/to/python-with-torch
 
 perl tests/run.pl --backend all
+perl tests/convergence/run.pl   # focused requirements 1-7 regression suite
 ```
 
 Pure-Odin native suite alone (no LibTorch, no Futhark):
@@ -93,6 +95,7 @@ The sum of squares is 30 and the gradient in row-major order is
 | Result | How to release it |
 | --- | --- |
 | Each returned tensor, including a successful `grad` | `torch.destroy(&t)` |
+| Futhark slice results and `try_*` error strings | `delete(result)` with the allocating Odin allocator |
 | `torch.shape`, typed slice copies and Futhark slice results | `delete(values)` with the allocating Odin allocator |
 | Nonempty `try_*` error string | `delete(err)` with the allocating Odin allocator |
 | `futhark.create_context()` | `futhark.destroy_context(&ctx)` |

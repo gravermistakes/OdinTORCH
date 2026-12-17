@@ -41,7 +41,7 @@ sub check_inventory_and_value {
 
 sub run_probe {
     my ($exe, $mode, $preload) = @_;
-    my $prefix = defined($preload) ? "LD_PRELOAD=$preload " : '';
+    my $prefix = defined($preload) ? "LD_PRELOAD=$preload OT_INJECT_OOM=1 " : '';
     my $out = `${prefix}$exe $mode 2>&1`;
     return ($? >> 8, $out);
 }
@@ -61,19 +61,19 @@ subtest 'Requirement 1: Odin-owned differentiation across providers' => sub {
     ok($out =~ /PROBE_OK/, 'probe completed');
 
     my %expected = (
-        loss                => sprintf("%.17g", 30.7225),
-        gx0                 => sprintf("%.17g", 15.6),
-        gx1                 => sprintf("%.17g", -36),
-        gx2                 => sprintf("%.17g", -1.5),
-        gy0                 => sprintf("%.17g", 10.5),
-        gy1                 => sprintf("%.17g", -18),
-        gy2                 => sprintf("%.17g", -0.75),
+        loss                => sprintf("%.17g", 130.75),
+        gx0                 => sprintf("%.17g", 13.5),
+        gx1                 => sprintf("%.17g", -84),
+        gx2                 => sprintf("%.17g", -2),
+        gy0                 => sprintf("%.17g", 18),
+        gy1                 => sprintf("%.17g", 63),
+        gy2                 => sprintf("%.17g", 0.5),
         explicit_seed_grad  => sprintf("%.17g", 24),
         zero_grad_value     => sprintf("%.17g", 0),
         has_grad_after_clear => '1',
         retry_grad          => sprintf("%.17g", 24),
-        retain_nonleaf0     => sprintf("%.17g", 4),
-        retain_nonleaf1     => sprintf("%.17g", -6),
+        retain_nonleaf0     => sprintf("%.17g", 1),
+        retain_nonleaf1     => sprintf("%.17g", 1),
         exp_d1              => sprintf("%.17g", exp(3)),
         exp_d2              => sprintf("%.17g", exp(3)),
     );
@@ -88,10 +88,10 @@ subtest 'Requirement 1: Odin-owned differentiation across providers' => sub {
         return 0 unless $got;
         return abs($got->[0] - $want) <= 1e-10 * (1 + abs($want));
     };
-    for my $pair (['loss', 30.7225], ['gx0', 15.6], ['gx1', -36], ['gx2', -1.5],
-                  ['gy0', 10.5], ['gy1', -18], ['gy2', -0.75],
+    for my $pair (['loss', 130.75], ['gx0', 13.5], ['gx1', -84], ['gx2', -2],
+                  ['gy0', 18], ['gy1', 63], ['gy2', 0.5],
                   ['explicit_seed_grad', 24], ['retry_grad', 24],
-                  ['retain_nonleaf0', 4], ['retain_nonleaf1', -6],
+                  ['retain_nonleaf0', 1], ['retain_nonleaf1', 1],
                   ['exp_d1', exp(3)], ['exp_d2', exp(3)], ['zero_grad_value', 0]) {
         ok($ok_val->($pair->[0], $pair->[1]), "analytical libtorch value $pair->[0]");
     }
@@ -119,7 +119,7 @@ subtest 'Requirement 2: Native-provider public API parity' => sub {
         eye_sum => '3', arange_len => '3', arange_last => '4',
         from_i64_sum => '10', from_i32_last => '-20',
         reshape_shape0 => '3', transpose_contiguous => '1',
-        slice_value => '4', index_select_value => '3', contiguous_value => '4',
+        slice_value => '3', index_select_value => '3', contiguous_value => '4',
         sum_dim => '6', mean_dim => '2.5', min_all => '1', max_all => '6',
         argmax => '2', neg => '-3',
         vjp_nonleaf0 => '1', vjp_nonleaf1 => '3',
@@ -153,7 +153,7 @@ subtest 'Requirement 3: Odin-owned semantic validation and metadata' => sub {
         axis_error => '1', device_error => '1',
         transpose_contig => '0', contiguous_contig => '1',
         transpose_rank => '2', transpose_dim0 => '3', transpose_dim1 => '2',
-        broadcast_value => '16',
+        broadcast_value => '36',
     );
     my @names = sort keys %exp;
     my ($ok, $why) = verify_inventory($p, \@names, 'semantics');
@@ -175,11 +175,11 @@ subtest 'Requirement 4: Futhark containment on all supported paths' => sub {
         vector_add        => [9, 9, 9, 9],
         saxpy             => [10.5, 12, 13.5, 15],
         row_sum           => [6, 15],
-        matmul            => [1, 3, 5, 9, 4, 10],
+        matmul            => [4.5, 0.5, 12, 0.5],
         vector_add_tensor => [9, 9, 9, 9],
         saxpy_tensor      => [10.5, 12, 13.5, 15],
         row_sum_tensor    => [6, 15],
-        matmul_tensor     => [1, 3, 5, 9, 4, 10],
+        matmul_tensor     => [4.5, 0.5, 12, 0.5],
     );
     for my $mode (sort keys %normal) {
         my ($nrc, $nout) = run_probe($exe, $mode);

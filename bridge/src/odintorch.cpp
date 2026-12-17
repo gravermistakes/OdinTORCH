@@ -555,6 +555,15 @@ bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes) {
   OT_END(false)
 }
 
+bool ot_tensor_zero_data(ot_tensor *t) {
+  OT_BEGIN
+  auto &value = mutable_value_of(t);
+  torch::NoGradGuard no_grad;
+  value.zero_();
+  return true;
+  OT_END(false)
+}
+
 void ot_tensor_free(ot_tensor *t) {
   try {
     delete t;

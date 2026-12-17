@@ -40,6 +40,7 @@ foreign odintorch {
 	ot_tensor_item_f64 :: proc(t: ^OT_Tensor, out: ^f64) -> bool ---
 	ot_tensor_item_i64 :: proc(t: ^OT_Tensor, out: ^i64) -> bool ---
 	ot_tensor_copy_data :: proc(t: ^OT_Tensor, out: rawptr, out_bytes: c.size_t) -> bool ---
+	ot_tensor_zero_data :: proc(t: ^OT_Tensor) -> bool ---
 	ot_tensor_free :: proc(t: ^OT_Tensor) ---
 
 	ot_tensor_clone :: proc(t: ^OT_Tensor) -> ^OT_Tensor ---

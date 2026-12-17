@@ -108,6 +108,9 @@ bool ot_tensor_item_f64(const ot_tensor *t, double *out);
 /* Truncate toward zero. Nonfinite and out-of-range inputs leave out unchanged. */
 bool ot_tensor_item_i64(const ot_tensor *t, int64_t *out);
 bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes);
+/* Zero all elements in place without recording autograd history. Primitive
+ * used by Odin-owned gradient lifecycle (Odin zero_grad). */
+bool ot_tensor_zero_data(ot_tensor *t);
 void ot_tensor_free(ot_tensor *t);
 
 /* Shape, layout and device operations. */

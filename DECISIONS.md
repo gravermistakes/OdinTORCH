@@ -82,7 +82,7 @@ remain valid after producing an output.
 
 ## ADR-003: Thread-local errors and recoverable wrappers
 
-**Status:** Accepted. Extended with `try_*` wrappers on 2026-12-16.
+**Status:** Accepted. Extended with `try_*` wrappers on 2026-12-16 and Odin-owned provider errors on 2026-12-17.
 
 **Context.** LibTorch reports many failures via C++ exceptions. Odin callers
 need diagnostics that survive the return across the C ABI.
@@ -160,9 +160,11 @@ until destruction.
   and their runtime functions are small enough to bind by hand for now.
 
 **Consequences.** Both CPU backends use the same Odin interface for 1-D
-and 2-D F32 arrays. Crossing the tensor boundary incurs copies and breaks
-the LibTorch autograd connection. Rebuilding requires Futhark because
-generated sources stay outside version control.
+and 2-D F32 arrays. Crossing the tensor boundary incurs explicit copies, but
+tensor adapters participate in Odin-owned differentiation through core graph
+nodes on the input tensor's provider. Every supported Futhark path executes
+through disposable worker containment (ADR-012). Rebuilding requires Futhark
+because generated sources stay outside version control.
 
 **Failed experiment fixed during baseline.** Freeing the Futhark config right
 after `futhark_context_new` aborted:
@@ -319,11 +321,49 @@ calls and `assert((*out = ...) != NULL)` in entry points. On allocation
 failure, the generated library aborts the process rather than returning a
 recoverable error (CI02).
 
-**Decision.** Isolate Futhark kernel execution behind a disposable worker
-subprocess containment boundary when fault-isolated or recoverable execution is
-required, so any native OOM abort or crash is caught via process exit status
-and reported as an explicit OdinTORCH error without crashing the caller.
+**Decision.** Isolate every supported Futhark kernel execution path —
+`vector_add`, `saxpy`, `row_sum_2d`, `matmul_2d`, and all ordinary tensor
+adapters — behind a disposable worker subprocess that creates its own Futhark
+context. Worker abort, signal, allocation failure, or short write is caught via
+process exit status and reported as an explicit OdinTORCH error beginning
+`Futhark: isolated worker`. Each path exposes a recoverable `try_*` wrapper;
+normal wrappers panic with the contained error. `try_vector_add_isolated`
+remains a compatibility alias, not the extent of containment.
 
 **Consequences.** Futhark's C and multicore backends remain usable without
-modifying generated C sources, and allocation-failure behavior is defined and
-testable.
+modifying generated C sources, allocation-failure behavior is defined for all
+supported paths, and OOM fault injection verifies every kernel and tensor
+adapter without crashing the caller process.
+
+## ADR-013: Unified provider contract and Odin-owned LibTorch differentiation
+
+**Status:** Accepted 2026-12-17. Extends ADR-010 and supersedes any direct
+public LibTorch metadata or autograd delegation in ADR-001/ADR-002.
+
+**Context.** Even after introducing `Native_CPU`, the public LibTorch path
+still delegated shape/rank/dtype/device queries, gradient-mode policy, and
+autograd lifecycle to LibTorch's C++ operations. That split semantics between
+providers and let LibTorch autograd own differentiation on that path.
+
+**Decision.** Define a common Odin-owned execution interface in
+`core/provider.odin` (`Exec_Request`, `Provider_Ops`, provider registry,
+contract validation) and route all public operations through semantic
+primitives in `core/ops.odin`. `core/native_provider.odin` registers the pure
+Odin provider and `torch/libtorch_provider.odin` registers a LibTorch provider
+that implements only primitive execution, byte copy and zero mutation beneath
+that contract. LibTorch tensors are created without autograd tracking; public
+metadata, validation, layout, broadcasting, device policy, forward graph
+construction, reverse-mode backward, seeds, and gradient lifecycle are owned
+by Odin in all cases. Additive ABI v1 `ot_tensor_zero_data` supports
+provider-neutral in-place gradient zeroing.
+
+**Alternatives considered.** Keep LibTorch autograd for tracked LibTorch
+tensors and special-case Odin graph nodes only for Futhark: rejected because it
+leaves two differentiation semantics and fails unified-provider parity.
+
+**Consequences.** LibTorch and Native_CPU share one public semantic and
+differentiation path and can be differentially verified. The public LibTorch
+path invokes no forbidden metadata or autograd ABI symbols; a regression shim
+(`tests/convergence/forbid_abi.c`) enforces this. New provider capabilities
+must be expressed as primitive operations plus Odin-owned semantics rather
+than provider policy calls.

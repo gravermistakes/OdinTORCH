@@ -1,23 +1,32 @@
 # OdinTORCH roadmap
 
-## Completed architectural convergence (2026-12-17)
+## Implemented and verified architecture (2026-12-17)
 
-- **Odin-owned core (`core/core.odin`)**: generation-checked `Tensor_Id` and
-  `Storage_Id` registries, `retain`/`release` refcounting, and centralized
-  semantic validation (shapes, strides, broadcasting, axis normalization with
-  rank-0 scalar semantics, dtype promotion, device checks).
-- **Provider interchangeability (`core/native_provider.odin`, `torch/`, `futhark/`)**:
-  pure-Odin `Native_CPU` reference provider runnable without LibTorch or
-  Futhark, `LibTorch` provider via C ABI v1, and Futhark `c`/`multicore`
-  providers with disposable-subprocess OOM containment.
-- **Odin-owned differentiation (`core/autograd.odin`)**: reverse-mode graph,
-  `create_graph` higher-order derivatives (`exp(x)`, `x^3`), `retain_graph`,
-  `retain_grad`, `zero_grad`, `clear_grad`, `no_grad`, explicit gradient seed
-  validation, and Futhark-backed tracked operations (`(x+x)x` -> `12`).
-- **Perl-owned verification (`tests/run.pl`)**: TAP suite with PyTorch
-  oracle serialization (`tests/python/emit_oracle.py`), analytical math,
-  metamorphic invariants, differential provider checks, comparator self-tests,
-  and OOM fault injection.
+- **Odin-owned core (`core/core.odin`, `core/ops.odin`)**: generation-checked
+  `Tensor_Id` and `Storage_Id` registries, `retain`/`release` refcounting,
+  centralized semantic validation, and provider-aware primitive operations
+  whose shape, dtype, layout, broadcasting and device semantics originate in
+  Odin.
+- **Coherent provider contract (`core/provider.odin`)**: `Exec_Request` and
+  `Provider_Ops` execution interface with result-contract validation. The pure
+  Odin `Native_CPU` provider and the LibTorch primitive provider register
+  beneath the same contract; LibTorch public calls no longer delegate metadata
+  or autograd semantics.
+- **Odin-owned differentiation (`core/autograd.odin`)**: reverse-mode graph
+  across `Native_CPU` and `LibTorch` including extended backward operations,
+  explicit gradient seed validation, `create_graph` higher-order derivatives
+  (`exp(x)`, `x^3`), `retain_graph`, `retain_grad`, `zero_grad`, `clear_grad`,
+  `no_grad`, and Futhark-backed tracked adapters on both providers.
+- **Futhark containment (`futhark/futhark.odin`)**: all four kernels and all
+  four tensor adapters run in disposable worker processes; OOM, abort, signal
+  and short-write failures become recoverable `try_*` errors and normal
+  wrappers panic with the contained error.
+- **Perl-owned verification (`tests/run.pl`, `tests/convergence/run.pl`)**: TAP
+  driver with PyTorch oracle serialization, independently specified 38-entry
+  oracle and 30-entry native observation inventories rejecting missing,
+  duplicate, malformed or unexpected results, analytical math, metamorphic
+  invariants, differential provider checks, comparator self-tests, OOM fault
+  injection, and a seven-requirement convergence regression suite.
 
 ## Remaining research and next steps
 

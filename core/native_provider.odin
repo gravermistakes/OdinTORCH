@@ -15,9 +15,11 @@ Provider_Capabilities :: struct {
 	supports_i64:   bool,
 	supports_i32:   bool,
 	supports_grad:  bool,
+	supports_isolated_failure: bool,
+	supports_compute: bool,
 }
 
-native_capabilities :: proc() -> Provider_Capabilities {
+native_capabilities :: proc "contextless" () -> Provider_Capabilities {
 	return Provider_Capabilities{
 		name          = "Odin Native CPU",
 		kind          = .Native_CPU,
@@ -26,6 +28,8 @@ native_capabilities :: proc() -> Provider_Capabilities {
 		supports_i64  = true,
 		supports_i32  = true,
 		supports_grad = true,
+		supports_isolated_failure = false,
+		supports_compute = true,
 	}
 }
 
@@ -644,10 +648,10 @@ native_binary :: proc(a_id, b_id: Tensor_Id, op: Binary_Op) -> (Tensor_Id, strin
 	return out_id, ""
 }
 
-native_scalar_op :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := false) -> (Tensor_Id, string) {
+native_scalar_op_with_dtype :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow: bool, out_dtype: DType) -> (Tensor_Id, string) {
 	a, aok := get_tensor(a_id)
 	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
-	out_id, aerr := native_alloc_tensor(a.shape, a.dtype, false, a.device)
+	out_id, aerr := native_alloc_tensor(a.shape, out_dtype, false, a.device)
 	if aerr != "" { return Tensor_Id{}, aerr }
 	out_e, _ := get_tensor(out_id)
 	out_s, _ := get_storage(out_e.storage)
@@ -670,6 +674,12 @@ native_scalar_op :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := 
 		write_elem_f64(out_s, i, res)
 	}
 	return out_id, ""
+}
+
+native_scalar_op :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := false) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	return native_scalar_op_with_dtype(a_id, scalar, op, is_pow, a.dtype)
 }
 
 native_unary :: proc(a_id: Tensor_Id, op: Unary_Op) -> (Tensor_Id, string) {
@@ -931,4 +941,162 @@ native_argmax :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, s
 		write_elem_i64(out_s, oi, best_idx)
 	}
 	return out_id, ""
+}
+
+
+// Provider execution contract -------------------------------------------------
+
+native_contiguous :: proc(tid: Tensor_Id) -> (Tensor_Id, string) {
+	return native_clone(tid)
+}
+
+native_to_device :: proc(tid: Tensor_Id, target: Device) -> (Tensor_Id, string) {
+	entry, ok := get_tensor(tid)
+	if !ok {
+		return Tensor_Id{}, strings.clone("OdinTORCH: stale or destroyed Tensor")
+	}
+	if derr := check_device(target); derr != "" {
+		delete(derr)
+		return Tensor_Id{}, strings.clone("OdinTORCH: native device transfer rejected; only CPU device 0 is available")
+	}
+	if target.kind != entry.device.kind || target.index != entry.device.index {
+		return Tensor_Id{}, strings.clone("OdinTORCH: native provider cannot transfer between devices")
+	}
+	if !retain_storage(entry.storage) {
+		return Tensor_Id{}, strings.clone("OdinTORCH: stale storage")
+	}
+	return register_tensor(entry.storage, entry.shape, entry.strides, entry.dtype, entry.device, .Native_CPU, false, true, entry.offset), ""
+}
+
+native_copy_bytes :: proc(e: ^Tensor_Entry, out: []u8) -> string {
+	s, sok := get_storage(e.storage)
+	if !sok {
+		return strings.clone("OdinTORCH: stale storage")
+	}
+	if decoder_err := check_dtype(e.dtype); decoder_err != "" {
+		return decoder_err
+	}
+	n, _ := checked_numel(e.shape)
+	need := int(n) * dtype_size(e.dtype)
+	if len(out) < need {
+		return strings.clone("OdinTORCH: output byte buffer is too small")
+	}
+	if n == 0 {
+		return ""
+	}
+	switch e.dtype {
+	case .F32:
+		dst := cast([^]f32)raw_data(out)
+		src := cast([^]f32)raw_data(s.raw_bytes)
+		for i in 0 ..< n {
+			dst[i] = src[logical_to_storage_idx(i, e.shape, e.strides, e.offset)]
+		}
+	case .F64:
+		dst := cast([^]f64)raw_data(out)
+		src := cast([^]f64)raw_data(s.raw_bytes)
+		for i in 0 ..< n {
+			dst[i] = src[logical_to_storage_idx(i, e.shape, e.strides, e.offset)]
+		}
+	case .I64:
+		dst := cast([^]i64)raw_data(out)
+		src := cast([^]i64)raw_data(s.raw_bytes)
+		for i in 0 ..< n {
+			dst[i] = src[logical_to_storage_idx(i, e.shape, e.strides, e.offset)]
+		}
+	case .I32:
+		dst := cast([^]i32)raw_data(out)
+		src := cast([^]i32)raw_data(s.raw_bytes)
+		for i in 0 ..< n {
+			dst[i] = src[logical_to_storage_idx(i, e.shape, e.strides, e.offset)]
+		}
+	}
+	return ""
+}
+
+native_mutate_zero :: proc(e: ^Tensor_Entry) -> string {
+	s, sok := get_storage(e.storage)
+	if !sok {
+		return strings.clone("OdinTORCH: stale storage")
+	}
+	n, _ := checked_numel(e.shape)
+	for i in 0 ..< n {
+		idx := logical_to_storage_idx(i, e.shape, e.strides, e.offset)
+		write_elem_f64(s, idx, 0.0)
+	}
+	return ""
+}
+
+native_execute :: proc(req: ^Exec_Request) -> (Tensor_Id, string) {
+	switch req.op {
+	case .Create_From_Bytes:
+		if req.out_dtype != DType.F32 && req.out_dtype != DType.F64 && req.out_dtype != DType.I64 && req.out_dtype != DType.I32 {
+			return Tensor_Id{}, strings.clone("OdinTORCH: invalid dtype")
+		}
+		n, nerr := checked_numel(req.out_shape)
+		if nerr != "" { return Tensor_Id{}, nerr }
+		nbytes := int(n) * dtype_size(req.out_dtype)
+		if len(req.data) < nbytes {
+			return Tensor_Id{}, strings.clone("OdinTORCH: creation data is shorter than the declared shape")
+		}
+		raw := make([]u8, nbytes)
+		if nbytes > 0 {
+			copy(raw, req.data[:nbytes])
+		}
+		sid := alloc_storage(.Native_CPU, req.out_dtype, req.out_device, n, raw)
+		return register_tensor(sid, req.out_shape, req.out_strides, req.out_dtype, req.out_device, .Native_CPU, false, true, req.out_offset), ""
+	case .Clone:
+		return native_clone(req.inputs[0])
+	case .Reshape:
+		return native_reshape(req.inputs[0], req.out_shape)
+	case .Transpose:
+		return native_transpose(req.inputs[0], req.dim0, req.dim1)
+	case .Contiguous:
+		return native_contiguous(req.inputs[0])
+	case .To_Dtype:
+		return native_to_dtype(req.inputs[0], req.out_dtype)
+	case .To_Device:
+		return native_to_device(req.inputs[0], req.out_device)
+	case .Slice:
+		return native_slice(req.inputs[0], req.axis, req.start, req.end, req.step)
+	case .Index_Select:
+		return native_index_select(req.inputs[0], req.axis, req.inputs[1])
+	case .Binary:
+		return native_binary(req.inputs[0], req.inputs[1], req.binary_op)
+	case .Scalar:
+		return native_scalar_op_with_dtype(req.inputs[0], req.scalar, req.binary_op, req.is_pow, req.out_dtype)
+	case .Unary:
+		return native_unary(req.inputs[0], req.unary_op)
+	case .Matmul:
+		return native_matmul(req.inputs[0], req.inputs[1])
+	case .Sum_All:
+		return native_sum_all(req.inputs[0])
+	case .Sum_Dim:
+		return native_sum_dim(req.inputs[0], req.axis, req.keepdim)
+	case .Mean_All:
+		return native_mean_all(req.inputs[0])
+	case .Mean_Dim:
+		return native_mean_dim(req.inputs[0], req.axis, req.keepdim)
+	case .Min_All:
+		return native_min_all(req.inputs[0])
+	case .Max_All:
+		return native_max_all(req.inputs[0])
+	case .Argmax:
+		return native_argmax(req.inputs[0], req.axis, req.keepdim)
+	}
+	return Tensor_Id{}, strings.clone("OdinTORCH: unsupported native execution request")
+}
+
+native_provider_ops :: proc "contextless" () -> Provider_Ops {
+	return Provider_Ops{
+		backend = .Native_CPU,
+		capabilities = native_capabilities,
+		execute = native_execute,
+		copy_bytes = native_copy_bytes,
+		mutate_zero = native_mutate_zero,
+	}
+}
+
+@(init)
+init_native_provider :: proc "contextless" () {
+	_ = register_provider(native_provider_ops())
 }

@@ -6,16 +6,16 @@ import "core:strings"
 import "odintorch:futhark"
 import "odintorch:torch"
 
-futhark_import :: proc(vals []f32) -> torch.Tensor {
+futhark_import :: proc(vals: []f32) -> torch.Tensor {
 	return torch.from_slice_f32(vals, []i64{i64(len(vals))})
 }
-futhark_import_2d :: proc(vals []f32, m, n: i64) -> torch.Tensor {
+futhark_import_2d :: proc(vals: []f32, m, n: i64) -> torch.Tensor {
 	return torch.from_slice_f32(vals, []i64{m, n})
 }
 tensor_values :: proc(t: torch.Tensor) -> []f32 {
 	return torch.to_f32_slice(t)
 }
-obs :: proc(name: string, vals []f32) {
+obs :: proc(name: string, vals: []f32) {
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
 	fmt.sbprintf(&b, "OBS %s", name)

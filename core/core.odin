@@ -86,6 +86,14 @@ g_registry: Registry
 
 // Semantic validation --------------------------------------------------------
 
+check_dtype :: proc(dt: DType) -> string {
+	switch dt {
+	case .F32, .F64, .I64, .I32:
+		return ""
+	}
+	return strings.clone("OdinTORCH: unknown dtype id")
+}
+
 dtype_size :: proc(dt: DType) -> int {
 	switch dt {
 	case .F32:
@@ -295,6 +303,9 @@ alloc_storage :: proc(
 	native_handle: rawptr = nil,
 	release_native: proc(h: rawptr) = nil,
 ) -> Storage_Id {
+	if cap(g_registry.storages) == 0 {
+		reserve(&g_registry.storages, 65536)
+	}
 	for &entry, i in g_registry.storages {
 		if !entry.alive {
 			entry.generation += 1
@@ -391,6 +402,12 @@ register_tensor :: proc(
 	copy(shape_copy, shape)
 	strides_copy := make([]i64, len(strides))
 	copy(strides_copy, strides)
+	if cap(g_registry.tensors) == 0 {
+		reserve(&g_registry.tensors, 65536)
+	}
+	if cap(g_registry.storages) == 0 {
+		reserve(&g_registry.storages, 65536)
+	}
 
 	for &entry, i in g_registry.tensors {
 		if !entry.alive {

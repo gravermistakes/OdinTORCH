@@ -6,6 +6,8 @@ use JSON::PP qw(decode_json);
 use Getopt::Long qw(GetOptions);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
+use lib abs_path(dirname(__FILE__)) . '/verification';
+use Observations qw(parse_result_lines parse_obs_lines verify_inventory);
 
 my $backend = 'all';
 GetOptions('backend=s' => \$backend) or die "Usage: $0 [--backend all|c|multicore|native]\n";
@@ -94,30 +96,6 @@ sub compare_observations {
         $max_err = $abs_err if $abs_err > $max_err;
     }
     return (1, $max_err);
-}
-
-sub parse_result_lines {
-    my ($text) = @_;
-    my %results;
-    my $saw_pass = 0;
-    for my $line (split /\r?\n/, $text) {
-        $saw_pass = 1 if $line eq 'ODIN_TESTS_PASSED' || $line eq 'ODIN_NATIVE_PASSED';
-        next unless $line =~ /^RESULT\s+/;
-        my @parts = split /\s+/, $line;
-        die "Malformed RESULT line: $line\n" if @parts < 5;
-        my ($name, $dtype, $rank) = @parts[1, 2, 3];
-        my @shape = @parts[4 .. 4 + $rank - 1];
-        my $count = $parts[4 + $rank];
-        my @vals  = @parts[5 + $rank .. $#parts];
-        die "Count mismatch in $name\n" if @vals != $count;
-        @vals = map { 0 + $_ } @vals;
-        $results{$name} = {
-            dtype  => $dtype,
-            shape  => \@shape,
-            values => \@vals,
-        };
-    }
-    return ($saw_pass, \%results);
 }
 
 # 1. Comparator self-tests (CI07) ---------------------------------------------
@@ -214,6 +192,39 @@ die "Failed to run PyTorch oracle emit_oracle.py\n" if $? != 0;
 my $oracle = decode_json($oracle_json);
 my $oracle_cases = $oracle->{cases};
 
+# Independently specified observation inventories. These lists live in the
+# verification driver, not in the programs under test. Missing, duplicate,
+# malformed, or unexpected observations fail the inventory check instead of
+# silently reducing coverage.
+my @oracle_names = qw(
+    ag2_grad_a ag2_grad_b ag2_loss ag3_grad ag4_grad ag4_zeroed
+    ag5_retain_leaf_grad ag5_retain_nonleaf_grad ag_grad_x ag_grad_y ag_loss
+    argmax_dim1 cast_f64 cast_i32 expr from_i32 futhark_matmul_2d
+    futhark_matmul_tensor futhark_row_sum futhark_row_sum_tensor futhark_saxpy
+    futhark_saxpy_tensor futhark_vector_add futhark_vector_add_tensor
+    index_select_cols int_sum matmul_reshape max_all mean_all mean_dim min_all
+    scalar_sub_div slice_step2 sum_all sum_dim sum_dim_keepdim transpose unary_f64
+);
+my @native_names = qw(
+    ag2_grad_a ag2_grad_b ag2_loss ag3_grad ag4_grad ag4_zeroed
+    ag5_retain_leaf_grad ag5_retain_nonleaf_grad ag_grad_x ag_grad_y ag_loss
+    argmax_dim1 cast_f64 cast_i32 expr from_i32 index_select_cols int_sum
+    matmul_reshape max_all mean_all mean_dim min_all scalar_sub_div slice_step2
+    sum_all sum_dim sum_dim_keepdim transpose unary_f64
+);
+
+subtest 'Oracle and native inventories are independently specified' => sub {
+    my %oracle_expected = map { $_ => 1 } @oracle_names;
+    my @oracle_extra = sort grep { !$oracle_expected{$_} } keys %$oracle_cases;
+    my @oracle_missing = sort grep { !exists $oracle_cases->{$_} } @oracle_names;
+    is(scalar(@oracle_extra), 0, 'oracle has no observations outside the inventory')
+        or diag("unexpected oracle cases: @oracle_extra");
+    is(scalar(@oracle_missing), 0, 'oracle provides every inventory observation')
+        or diag("missing oracle cases: @oracle_missing");
+    is(scalar(@oracle_names), 38, 'oracle inventory has 38 entries');
+    is(scalar(@native_names), 30, 'native inventory has 30 entries');
+};
+
 # 3. Build fault-injection library and ci_probe --------------------------------
 my $oom_so = "$root/build/lib/liboom_inject.so";
 system($cc, '-O2', '-fPIC', '-shared', "$root/tests/investigative/oom_inject.c", '-ldl', '-o', $oom_so) == 0
@@ -235,11 +246,14 @@ for my $fb (@backends_to_run) {
         my $odin_out = `"$root/build/bin/odintorch_odin_tests" 2>&1`;
         is($? >> 8, 0, "odintorch_odin_tests ($fb) exited 0") or diag($odin_out);
 
-        my ($saw_pass, $got_cases) = parse_result_lines($odin_out);
+        my $parsed = parse_result_lines($odin_out);
+        my ($saw_pass, $got_cases) = ($parsed->{passed}, $parsed->{results});
         ok($saw_pass, "ODIN_TESTS_PASSED marker present ($fb)");
+        my ($inv_ok, $inv_why) = verify_inventory($parsed, \@oracle_names, "futhark-$fb");
+        ok($inv_ok, "observation inventory exact ($fb)") or diag($inv_why);
 
         # Oracle comparisons owned by Perl
-        for my $name (sort keys %$oracle_cases) {
+        for my $name (@oracle_names) {
             ok(exists $got_cases->{$name}, "RESULT $name emitted ($fb)");
             if (exists $got_cases->{$name}) {
                 my ($ok, $info) = compare_observations($got_cases->{$name}, $oracle_cases->{$name});
@@ -328,12 +342,16 @@ if ($backend eq 'all' || $backend eq 'native') {
         my $native_out = `"$native_bin" 2>&1`;
         is($? >> 8, 0, 'odintorch_native_tests exited 0') or diag($native_out);
 
-        my ($saw_pass, $got_native) = parse_result_lines($native_out);
+        my $native_parsed = parse_result_lines($native_out);
+        my ($saw_pass, $got_native) = ($native_parsed->{passed}, $native_parsed->{results});
         ok($saw_pass, 'ODIN_NATIVE_PASSED marker present');
+        my ($ninv_ok, $ninv_why) = verify_inventory($native_parsed, \@native_names, 'native');
+        ok($ninv_ok, 'native observation inventory exact') or diag($ninv_why);
         $native_results = $got_native;
 
-        for my $name (sort keys %$got_native) {
-            if (exists $oracle_cases->{$name}) {
+        for my $name (@native_names) {
+            ok(exists $got_native->{$name}, "native RESULT $name emitted");
+            if (exists $got_native->{$name} && exists $oracle_cases->{$name}) {
                 my ($ok, $info) = compare_observations($got_native->{$name}, $oracle_cases->{$name});
                 ok($ok, "native vs oracle: $name") or diag($info);
             }
@@ -344,13 +362,25 @@ if ($backend eq 'all' || $backend eq 'native') {
 if ($backend eq 'all' && $native_results) {
     subtest 'Differential provider equivalence (Native Odin vs LibTorch)' => sub {
         my $odin_out = `"$root/build/bin/odintorch_odin_tests" 2>&1`;
-        my (undef, $got_lt) = parse_result_lines($odin_out);
-        for my $name (sort keys %$native_results) {
-            next unless exists $got_lt->{$name};
-            my ($ok, $info) = compare_observations($native_results->{$name}, $got_lt->{$name});
-            ok($ok, "differential equivalence: $name") or diag($info);
+        my $lt_parsed = parse_result_lines($odin_out);
+        my $got_lt = $lt_parsed->{results};
+        my ($lt_inv_ok, $lt_inv_why) = verify_inventory($lt_parsed, \@oracle_names, 'differential-libtorch');
+        ok($lt_inv_ok, 'differential LibTorch observation inventory exact') or diag($lt_inv_why);
+        for my $name (@native_names) {
+            ok(exists $got_lt->{$name}, "differential RESULT $name present");
+            if (exists $got_lt->{$name} && exists $native_results->{$name}) {
+                my ($ok, $info) = compare_observations($native_results->{$name}, $got_lt->{$name});
+                ok($ok, "differential equivalence: $name") or diag($info);
+            }
         }
     };
 }
+
+subtest 'Architectural convergence regression suite' => sub {
+    my $out = `perl "$root/tests/convergence/run.pl" 2>&1`;
+    my $rc = $? >> 8;
+    is($rc, 0, 'all seven convergence requirements pass') or diag($out);
+    like($out, qr/^1\.\.7$/m, 'convergence suite reports all seven subtests');
+};
 
 done_testing();

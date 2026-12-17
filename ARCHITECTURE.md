@@ -9,24 +9,38 @@ marked unverified (such as GPU execution) is not a supported path.
 Odin user code
    |
    +-- odintorch:core    (Tensor_Id/Storage_Id, generation-checked ownership,
-   |                      semantic validation, Native_CPU provider,
-   |                      Odin-owned reverse-mode differentiation)
-   |
-   +-- odintorch:torch   (Public API, Provider switching: LibTorch / Native_CPU)
+   |                      Odin-owned semantic validation and primitives,
+   |                      provider registry and Provider_Ops contract,
+   |                      Odin-owned differentiation across all providers)
    |       |
+   |       +-- core/provider.odin     (Exec_Request, Provider_Ops, contract checks)
+   |       +-- core/ops.odin          (semantic primitives and creation/copy helpers)
+   |       +-- core/native_provider.odin (pure-Odin Native_CPU provider)
+   |       +-- core/autograd.odin     (forward graph nodes, reverse-mode backward)
+   |
+   +-- odintorch:torch   (Public API; LibTorch / Native_CPU provider selection)
+   |       |
+   |       +-- torch/libtorch_provider.odin (primitive calls only; no public
+   |       |                                autograd or metadata delegation)
    |       +-- foreign ABI: bridge/include/odintorch.h -> libodintorch.so
    |
-   +-- odintorch:futhark (Context, Futhark c/multicore kernels, subprocess
-                          containment, Odin-tracked Native_CPU adapters)
+   +-- odintorch:futhark (Context, Futhark c/multicore kernels, isolated worker
+                          containment on all supported paths, Odin-tracked
+                          tensor adapters for every provider)
 ```
 
 Odin owns public tensor identity, shape/rank/stride/dtype/device validation,
-generation-checked lifetime management, provider selection, and the Odin-owned
-differentiation graph (`core/core.odin`, `core/native_provider.odin`,
-`core/autograd.odin`). LibTorch and Futhark are acceleration providers behind
-explicit boundaries. Verification orchestration and mathematical assertions live
-in Perl (`tests/run.pl`), with Python (`tests/python/emit_oracle.py`) restricted
-to PyTorch behavioral oracle serialization.
+broadcasting, layout and device policy, generation-checked lifetime management,
+provider selection, and the Odin-owned differentiation graph
+(`core/core.odin`, `core/provider.odin`, `core/ops.odin`,
+`core/native_provider.odin`, `core/autograd.odin`). LibTorch and Futhark are
+acceleration providers behind explicit boundaries and the common provider
+execution contract. Public LibTorch operations create tensors without
+LibTorch autograd state and route metadata, validation, graph building and
+gradient lifecycle through Odin. Verification orchestration and mathematical
+assertions live in Perl (`tests/run.pl` and `tests/convergence/run.pl`), with
+Python (`tests/python/emit_oracle.py`) restricted to PyTorch behavioral oracle
+serialization.
 
 ## Why a bridge exists
 
@@ -66,17 +80,22 @@ be revisited if a stable C shim later covers the needed general API.
 
 ## Ownership and handle model
 
-A heap-allocated `ot_tensor` holds one reference-counted `torch::Tensor`.
-Each tensor result, including a gradient, gets its own wrapper. Operations
-borrow input handles. The following lifetimes are distinct.
+Odin's registry owns public `Tensor_Id`/`Storage_Id` identity with generation
+checks and reference counts. A provider storage may hold an opaque LibTorch
+wrapper: a heap-allocated `ot_tensor` containing one reference-counted
+`torch::Tensor`. Each provider tensor result, including a gradient created
+through Odin's graph, gets its own wrapper. Operations borrow input handles.
+The following lifetimes are distinct.
 
-- **Wrapper.** Call `torch.destroy(&t)` for each owned result. This deletes
-  the C++ wrapper and clears that variable. Assignment copies the pointer
+- **Public wrapper.** Call `torch.destroy(&t)` for each owned result. This
+  releases the Odin registry reference and clears that variable; stale or
+  aliased IDs are rejected by generation checks. Assignment copies the ID
   without acquiring a reference. Never use or destroy an alias after release.
-- **Storage.** Views such as transpose and slice can share storage.
-  `reshape` and `contiguous` may reuse storage. `detach` shares storage but
-  disconnects the result from the graph. `clone` copies the data. LibTorch
-  releases storage when the last reference goes away.
+- **Storage.** Views such as transpose and slice can share Odin storage
+  metadata. `reshape` and `contiguous` may reuse storage. `detach` shares
+  storage but disconnects the result from the graph. `clone` copies the data.
+  The LibTorch provider releases its native handle when the last Odin storage
+  reference goes away.
 - **Inputs.** Shape arrays are borrowed for the duration of the native call.
   Each `from_slice_*` copies the required prefix into LibTorch storage and
   can convert to another supported dtype. A scalar has rank zero and needs
@@ -99,68 +118,96 @@ before the next operation on the same thread. It is `NULL` when clear.
 `ot_tensor_free` preserves pending errors and accepts `NULL`. Diagnostic
 strings from the C API remain library-owned.
 
-Most Odin wrappers panic on errors. Recoverable operations are
+Most Odin wrappers panic on errors. Recoverable tensor operations are
 `try_zeros`, `try_from_slice_f64`, `try_reshape`, `try_slice`, `try_to_device`,
-`try_matmul`, `try_backward_ex` and `try_to_f64_slice`. Check the error string
-before using a result. Success returns `""`. Failure returns a copy allocated
-with `context.allocator` that the caller must delete. If that allocator cannot
-store the error itself, the wrapper panics. `library_version()` borrows a
-static string and requires no cleanup.
+`try_matmul`, `try_backward_ex` and `try_to_f64_slice`. All dispatch through
+the same Odin-owned core primitives and graph as their panicking counterparts.
+Every Futhark slice kernel and tensor adapter also has a `try_*` form:
+`try_vector_add`, `try_saxpy`, `try_row_sum_2d`, `try_matmul_2d`,
+`try_vector_add_tensor`, `try_saxpy_tensor`, `try_row_sum_tensor` and
+`try_matmul_tensor`. Check the error string before using a result. Success
+returns `""`. Failure returns a copy allocated with `context.allocator` that
+the caller must delete. If that allocator cannot store the error itself, the
+wrapper panics. `library_version()` borrows a static string and requires no
+cleanup.
 
-## Tensor operations in the baseline
+## Tensor operations in the implemented CPU baseline
 
-The [C header](bridge/include/odintorch.h) and [Odin wrappers](torch/torch.odin)
-define the full public tensor surface. Dtype IDs are F32=0, F64=1, I64=2
-and I32=3.
+The [C header](bridge/include/odintorch.h), [Odin public wrappers](torch/torch.odin)
+and [Odin semantic primitives](core/ops.odin) define the public tensor surface.
+Dtype IDs are F32=0, F64=1, I64=2 and I32=3. All public operations validate
+and dispatch through `core/ops.odin` to the active provider's `Provider_Ops`
+entry in `core/provider.odin`.
 
 - Create tensors with `zeros`, `ones`, `full`, `eye`, `arange` or
-  `from_slice_f32/f64/i64/i32`. The bridge accepts shape arguments of at
-  most 64 dimensions. Creation dimensions must be nonnegative.
+  `from_slice_f32/f64/i64/i32`. Shape arguments have at most 64 dimensions
+  and creation dimensions must be nonnegative; Odin checks these rules before
+  invoking a provider.
 - Query rank, shape, element count, dtype, device, contiguity, gradient
-  tracking and leaf status. Use `reshape` with at most one inferred dimension
-  (`-1`), `transpose`, `slice`, `index_select`, `to_dtype` or `to_device`.
+  tracking and leaf status from Odin's tensor registry. Use `reshape` with at
+  most one inferred dimension (`-1`), `transpose`, `slice`, `index_select`,
+  `to_dtype` or `to_device`.
 - Math includes tensor and scalar add/subtract/multiply/divide, `matmul`,
   `pow_scalar`, `neg`, `abs`, `exp`, `log`, `sqrt`, `sin` and `cos`.
   Reduce with `sum_all`, `mean_all`, `min_all`, `max_all`, `sum_dim`,
   `mean_dim` or `argmax`. The dimension reductions accept `keepdim`.
+- Shape, broadcasting, axis, dtype and device validation is performed in Odin
+  before provider execution; providers echo the requested output contract and
+  `validate_result_contract` rejects deviations. LibTorch primitives never
+  supply metadata, layout, broadcasting or autograd policy back to Odin.
 
 ## Autograd
 
+Odin owns differentiation semantics for every provider, including LibTorch.
+Public forward operations create provider tensors and attach `Grad_Node`
+records in `core/autograd.odin`; LibTorch handles are created without
+autograd tracking. Backward traverses Odin's topological graph, computes
+gradient tensors with Odin's provider primitives, accumulates gradients, and
+manages gradient lifetime in Odin.
+
 Set `requires_grad` on floating-point leaves at creation or with
 `set_requires_grad`. Disabling gradients on a non-leaf fails. Use `detach`
-to obtain a separate handle outside the graph. Pair `guard := torch.begin_no_grad()` with
-`defer torch.end_no_grad(guard)` on the same thread to restore the previous
-gradient mode. This controls graph recording for operations inside the scope.
+to obtain a separate handle outside the graph. Pair `guard := torch.begin_no_grad()`
+with `defer torch.end_no_grad(guard)` on the same thread to restore the
+previous gradient mode. This controls graph recording for operations inside
+the scope.
 
 Use `backward` for a one-element loss and `backward_with_grad` for a
-vector-Jacobian product. Explicit gradients must have exactly the output
-shape. The bridge rejects mismatches before accumulating gradients or
-consuming the graph, so the caller can retry. `backward_ex` accepts an
-optional gradient and explicit `retain_graph` and `create_graph` flags, both false by default.
-Retain the graph if a later pass needs the same saved intermediates.
+vector-Jacobian product. Explicit gradients must have exactly the output shape
+and must use the same provider and device as the output; Odin rejects
+mismatches before accumulating gradients or consuming the graph, so the caller
+can retry. `backward_ex` accepts an optional gradient and explicit
+`retain_graph` and `create_graph` flags, both false by default. Retain the
+graph if a later pass needs the same saved intermediates.
 
 Leaves accumulate gradients. Call `retain_grad` on a non-leaf before backward
-to retain its gradient too. For an unavailable gradient, `ot_tensor_grad`
-returns `NULL` with no error and `torch.grad` returns `(Tensor{}, false)`.
-A successful `grad` returns a handle sharing the gradient buffer. `zero_grad`
-clears an existing buffer in place and does nothing if absent. Clone a
-gradient before zeroing if a snapshot is needed.
+to retain its gradient too. For an unavailable gradient, `torch.grad` returns
+`(Tensor{}, false)` with no error. A successful `grad` returns an owning
+reference sharing the gradient buffer. `zero_grad` zeroes an existing buffer
+in place through the provider's `mutate_zero` primitive (a native copy on
+`Native_CPU` or `ot_tensor_zero_data` on `LibTorch`) and does nothing if
+absent. Clone a gradient before zeroing if a snapshot is needed.
 
 `clear_grad` removes the tensor's reference to its gradient. It is safe to
 repeat, and any previously acquired gradient handle remains valid. The next
-backward pass starts fresh. With `create_graph = true`, LibTorch can form a
-cycle between a leaf and its gradient. Clear each such gradient after
-acquiring the derivative handles you need. Zeroing alone leaves the
-reference in place.
+backward pass starts fresh. With `create_graph = true`, Odin records
+derivative computations as new graph nodes so higher-order derivatives work
+without LibTorch autograd. Clear each such gradient after acquiring the
+derivative handles you need; zeroing alone leaves the reference in place.
 
 The `higher_order` contract differentiates x³ at x = 3. It retains the graph
 and creates a derivative graph on the first pass, obtains the first
 derivative (27), clears the leaf gradient and differentiates the saved
-handle to obtain 18. This verifies one scalar second derivative.
+handle to obtain 18. Both are computed through Odin's graph on either CPU
+provider.
 
 ## Device policy (CPU-only baseline)
 
-`make_device` in the bridge:
+Device semantics are owned by Odin (`core.core.check_device` and the public
+provider queries). CPU index 0 is available; CUDA and ROCm requests are
+rejected before any provider execution with a clear Odin error and no CPU
+fallback. `make_device` in the LibTorch bridge also rejects GPU kinds as
+defense in depth:
 
 - `OT_DEVICE_CPU` requires index 0 and returns `torch::kCPU`.
 - `OT_DEVICE_CUDA` throws a clear error: this build enables only CPU.
@@ -168,7 +215,7 @@ handle to obtain 18. This verifies one scalar second derivative.
   verified in this build.
 - Unknown device ids are invalid arguments.
 
-`ot_device_available(CPU)` is true; CUDA and ROCm report false; CPU device
+`torch.device_available(CPU)` is true; CUDA and ROCm report false; CPU device
 count is 1. A failed device request never returns a CPU tensor by fallback.
 `to_device` currently only accepts CPU. There is no HIP stream, memory-pool,
 or device-guard integration.
@@ -194,18 +241,31 @@ before multiplication and return zero-initialized results when a dimension
 is zero. For example, m×0 times 0×n produces m×n zeros. Empty vector calls
 skip the kernel. Delete returned slices with the allocating Odin allocator.
 
-Tensor adapters copy F32 data into Odin slices, then into Futhark arrays.
-They synchronize before reading results, copy back through Odin slices into
-new tensors, and release intermediate buffers. No autograd connection
-crosses this boundary.
+Every supported Futhark execution path has defined failure behavior through
+process containment: `vector_add`, `saxpy`, `row_sum_2d`, `matmul_2d`, and all
+four tensor adapters run the kernel in a disposable worker process with its
+own Futhark context. Native OOM aborts, crashes, signals, or short writes are
+converted into an owned error beginning `Futhark: isolated worker ...`.
+Each kernel and adapter has a recoverable `try_*` form returning that error;
+normal wrappers panic with the contained error instead of terminating the
+parent process. `try_vector_add_isolated` remains as a compatibility alias for
+the original isolated vector-add entry point.
+
+Tensor adapters copy F32 data into Odin slices, then into Futhark arrays,
+copy results back through Odin slices into new tensors, and release
+intermediate buffers. They validate dtype, rank, shape, provider and device in
+Odin, then record Odin-owned graph nodes (`op_futhark_add_result`,
+`op_futhark_saxpy_result`, `op_futhark_row_sum_result`,
+`op_futhark_matmul_result`) on whichever provider owns the input tensors.
+Tracked `Native_CPU` and `LibTorch` tensors therefore differentiate through
+the same Odin graph; no provider autograd connection crosses the boundary.
 
 Pair `create_context()` with `destroy_context(&ctx)`. Futhark 0.30.1 keeps
 its config in use until context destruction, so the wrapper frees the
 context first and the config second. Generated arrays are released with
-their rank-specific free functions. Kernel failures panic after copying
-the diagnostic and releasing the Futhark error string with `libc.free`.
-
-## Validation architecture
+their rank-specific free functions. Worker-local contexts follow the same
+rule, and kernel failures copy diagnostics and release the Futhark error
+string with `libc.free` inside the worker.## Validation architecture
 
 - **C ABI smoke test** (`bridge/tests/smoke.c`): compiles as C (not C++),
   exercises creation, metadata, copy, autograd, error path (undersized buffer
@@ -213,11 +273,21 @@ the diagnostic and releasing the Futhark error string with `libc.free`.
 - **Odin tests** (`tests/odin/main.odin`): semantic checks for creation,
   shapes, views, copies, dtypes, autograd leaf rules and Futhark values; emits
   machine-readable `RESULT` lines for numerical comparisons.
-- **PyTorch reference check** (`tests/python/check_reference.py`): recomputes
-  the same 38 cases in PyTorch 2.7.1+cpu and checks dtype, shape, count and
-  values. F32 tolerance is `1e-5`; F64 tolerance is `1e-10`; integers must
-  match exactly. `scripts/test.sh` requires the `ODIN_TESTS_PASSED` marker and
-  compares all reference cases.
+- **PyTorch reference check** (`tests/python/emit_oracle.py` and
+  `tests/run.pl`): Python serializes the same 38 cases from PyTorch 2.7.1+cpu;
+  Perl compares dtype, shape, count and values with F32 tolerance `1e-5`,
+  F64 tolerance `1e-10`, and exact integers.
+- **Independent observation inventories** (`tests/verification/Observations.pm`
+  and `tests/run.pl`): Perl hard-codes the 38 oracle and 30 native observation
+  names and rejects malformed, duplicate, missing or unexpected results rather
+  than allowing coverage to shrink silently.
+- **Convergence regression suite** (`tests/convergence/run.pl`): seven
+  Perl-controlled subtests cover Odin-owned LibTorch differentiation (with an
+  `LD_PRELOAD` shim forbidding public LibTorch autograd/metadata ABI symbols),
+  native provider parity, Odin-owned semantic validation, containment across
+  all Futhark paths under OOM injection, inventory integrity, provider
+  capabilities and documentation accuracy. `tests/run.pl` invokes this suite
+  as its final subtest.
 
 The comparison is reproducible because inputs and operation order are
 hard-coded identically in both test files. It is not a fuzz or property test
