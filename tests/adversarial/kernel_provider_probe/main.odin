@@ -74,7 +74,9 @@ run_storage_backend :: proc(prefix: string, provider: torch.Provider) {
 	check(torch.requires_grad(out), "kernel result participates in Odin autograd")
 	obs_s(fmt.aprintf("%s_grad_attached", prefix), "1")
 
-	torch.backward(out)
+	seed := torch.from_slice_f32([]f32{1, 1, 1}, []i64{3})
+	defer torch.destroy(&seed)
+	torch.backward_with_grad(out, seed)
 	ga, oka := torch.grad(a)
 	gb, okb := torch.grad(b)
 	check(oka && okb, "Odin-owned backward produced both gradients")

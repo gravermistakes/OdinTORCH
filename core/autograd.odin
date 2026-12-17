@@ -5,6 +5,7 @@ package core
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 
@@ -187,6 +188,193 @@ op_binary :: proc(a_id, b_id: Tensor_Id, op: Binary_Op) -> (Tensor_Id, string) {
 			save_tensor(node, 0, a_id)
 			save_tensor(node, 1, b_id)
 		}
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+// Kernel-provider tensor operations ------------------------------------------
+// Kernel-only providers compute raw output bytes through core.kernel_dispatch.
+// Odin validates the actual kernel output, creates the result tensor using the
+// input tensors' storage provider, and attaches Odin-owned differentiation.
+
+@(private = "file")
+create_kernel_f32_result :: proc(backend: Backend_Kind, res: ^Kernel_Result, shape: []i64, device: Device) -> (Tensor_Id, string) {
+	defer kernel_result_destroy(res)
+	return create_f32_from_bytes(backend, res.data, shape, device)
+}
+
+op_kernel_vector_add :: proc(provider_id: string, a_id, b_id: Tensor_Id) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+	if a.dtype != .F32 || b.dtype != .F32 {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel vector_add requires F32 tensors")
+	}
+	if len(a.shape) != 1 || len(b.shape) != 1 || a.shape[0] != b.shape[0] {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel vector_add requires equal-length 1-D tensors")
+	}
+	if a.backend != b.backend || a.device != b.device {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel vector_add operands must share storage provider and device")
+	}
+	a_data, aerr := prim_to_f32_slice(a_id)
+	if aerr != "" { return Tensor_Id{}, aerr }
+	defer delete(a_data)
+	b_data, berr := prim_to_f32_slice(b_id)
+	if berr != "" { return Tensor_Id{}, berr }
+	defer delete(b_data)
+	shape := []i64{a.shape[0]}
+	defer delete(shape)
+	req := Kernel_Request{
+		op = .Vector_Add, dtype = .F32, device = a.device,
+		inputs = [2][]u8{mem.slice_to_bytes(a_data), mem.slice_to_bytes(b_data)},
+		input_count = 2, out_shape = shape,
+	}
+	res, err := kernel_dispatch(provider_id, &req)
+	if err != "" { return Tensor_Id{}, err }
+	out_id, cerr := create_kernel_f32_result(a.backend, &res, shape, a.device)
+	if cerr != "" { return Tensor_Id{}, cerr }
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Add, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_kernel_saxpy :: proc(provider_id: string, alpha: f32, x_id, y_id: Tensor_Id) -> (Tensor_Id, string) {
+	x, xok := get_tensor(x_id)
+	if !xok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor x") }
+	y, yok := get_tensor(y_id)
+	if !yok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor y") }
+	if x.dtype != .F32 || y.dtype != .F32 {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel saxpy requires F32 tensors")
+	}
+	if !shapes_equal(x.shape, y.shape) {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel saxpy requires matching tensor shapes")
+	}
+	if x.backend != y.backend || x.device != y.device {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel saxpy operands must share storage provider and device")
+	}
+	x_data, xerr := prim_to_f32_slice(x_id)
+	if xerr != "" { return Tensor_Id{}, xerr }
+	defer delete(x_data)
+	y_data, yerr := prim_to_f32_slice(y_id)
+	if yerr != "" { return Tensor_Id{}, yerr }
+	defer delete(y_data)
+	shape := slice.clone(x.shape)
+	defer delete(shape)
+	req := Kernel_Request{
+		op = .Saxpy, dtype = .F32, device = x.device,
+		inputs = [2][]u8{mem.slice_to_bytes(x_data), mem.slice_to_bytes(y_data)},
+		input_count = 2, out_shape = shape, alpha = alpha,
+	}
+	res, err := kernel_dispatch(provider_id, &req)
+	if err != "" { return Tensor_Id{}, err }
+	out_id, cerr := create_kernel_f32_result(x.backend, &res, shape, x.device)
+	if cerr != "" { return Tensor_Id{}, cerr }
+	if g_grad_enabled && (x.requires_grad || y.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Futhark_Saxpy, out_id)
+		node.scalar = f64(alpha)
+		attach_input(node, 0, x_id)
+		attach_input(node, 1, y_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_kernel_row_sum :: proc(provider_id: string, x_id: Tensor_Id) -> (Tensor_Id, string) {
+	x, xok := get_tensor(x_id)
+	if !xok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	if x.dtype != .F32 || len(x.shape) != 2 {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel row_sum requires a 2-D F32 tensor")
+	}
+	m := x.shape[0]
+	n := x.shape[1]
+	if m != 0 && n > i64(max(int) / size_of(f32)) / m {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel row_sum input byte size overflows int")
+	}
+	data, derr := prim_to_f32_slice(x_id)
+	if derr != "" { return Tensor_Id{}, derr }
+	defer delete(data)
+	shape := []i64{m}
+	defer delete(shape)
+	req := Kernel_Request{
+		op = .Row_Sum, dtype = .F32, device = x.device,
+		inputs = [2][]u8{mem.slice_to_bytes(data), nil},
+		input_count = 1, out_shape = shape, m = m, n = n,
+	}
+	res, err := kernel_dispatch(provider_id, &req)
+	if err != "" { return Tensor_Id{}, err }
+	out_id, cerr := create_kernel_f32_result(x.backend, &res, shape, x.device)
+	if cerr != "" { return Tensor_Id{}, cerr }
+	if g_grad_enabled && x.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Futhark_Row_Sum, out_id)
+		node.axis = 1
+		node.keepdim = false
+		attach_input(node, 0, x_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_kernel_matmul :: proc(provider_id: string, a_id, b_id: Tensor_Id) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+	if a.dtype != .F32 || b.dtype != .F32 {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel matmul requires F32 tensors")
+	}
+	if len(a.shape) != 2 || len(b.shape) != 2 {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel matmul requires 2-D tensors")
+	}
+	if a.shape[1] != b.shape[0] {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel matmul inner dimensions must match")
+	}
+	if a.backend != b.backend || a.device != b.device {
+		return Tensor_Id{}, strings.clone("OdinTORCH: kernel matmul operands must share storage provider and device")
+	}
+	m := a.shape[0]
+	k := a.shape[1]
+	n := b.shape[1]
+	a_data, aerr := prim_to_f32_slice(a_id)
+	if aerr != "" { return Tensor_Id{}, aerr }
+	defer delete(a_data)
+	b_data, berr := prim_to_f32_slice(b_id)
+	if berr != "" { return Tensor_Id{}, berr }
+	defer delete(b_data)
+	shape := []i64{m, n}
+	defer delete(shape)
+	req := Kernel_Request{
+		op = .Matmul, dtype = .F32, device = a.device,
+		inputs = [2][]u8{mem.slice_to_bytes(a_data), mem.slice_to_bytes(b_data)},
+		input_count = 2, out_shape = shape, m = m, k = k, n = n,
+	}
+	res, err := kernel_dispatch(provider_id, &req)
+	if err != "" { return Tensor_Id{}, err }
+	out_id, cerr := create_kernel_f32_result(a.backend, &res, shape, a.device)
+	if cerr != "" { return Tensor_Id{}, cerr }
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Matmul, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		save_tensor(node, 0, a_id)
+		save_tensor(node, 1, b_id)
 		out_e.grad_node = node
 	}
 	return out_id, ""

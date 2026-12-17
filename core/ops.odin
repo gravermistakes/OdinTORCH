@@ -80,6 +80,10 @@ create_with_bytes :: proc(
 	return tid, ""
 }
 
+create_f32_from_bytes :: proc(backend: Backend_Kind, data: []u8, shape: []i64, device: Device) -> (Tensor_Id, string) {
+	return create_with_bytes(backend, data, shape, .F32, false, device)
+}
+
 create_zeros :: proc(backend: Backend_Kind, shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> (Tensor_Id, string) {
 	if derr := check_device(device); derr != "" { return Tensor_Id{}, derr }
 	if dterr := check_dtype(dtype); dterr != "" { return Tensor_Id{}, dterr }

@@ -12,6 +12,7 @@ package futhark
 import "core:c"
 import "core:c/libc"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -78,6 +79,7 @@ futhark_kernel_ops :: proc "contextless" () -> core.Kernel_Provider_Ops {
 	return core.Kernel_Provider_Ops{
 		provider_id = "futhark",
 		capabilities = capabilities,
+		execute = futhark_execute_kernel,
 	}
 }
 
@@ -535,6 +537,26 @@ close_if_open :: proc(fd: ^posix.FD) {
 }
 
 @(private = "file")
+ensure_sigpipe_ignored :: proc() {
+	// A worker may close its request pipe while the parent is transmitting.
+	// Ignore SIGPIPE before any write so the parent receives EPIPE instead of
+	// being terminated. Request paths also poll before writing.
+	_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
+}
+
+@(private = "file")
+set_cloexec :: proc(fd: posix.FD) -> string {
+	flags := posix.fcntl(fd, .GETFD)
+	if flags < 0 {
+		return fmt.aprintf("Futhark: isolated worker fcntl(GETFD) failed (errno %d)", int(posix.get_errno()))
+	}
+	if posix.fcntl(fd, .SETFD, flags | i32(posix.FD_CLOEXEC)) < 0 {
+		return fmt.aprintf("Futhark: isolated worker fcntl(SETFD) failed (errno %d)", int(posix.get_errno()))
+	}
+	return ""
+}
+
+@(private = "file")
 free_cstring :: proc(c: cstring) {
 	if c != nil {
 		free(rawptr(c))
@@ -808,6 +830,7 @@ isolated_execute :: proc(job: Kernel_Job) -> ([]f32, string) {
 	if verr := validate_job(job); verr != "" {
 		return nil, verr
 	}
+	ensure_sigpipe_ignored()
 	expected_len := job_expected_len(job)
 	if expected_len == 0 {
 		return make([]f32, 0), ""
@@ -826,11 +849,27 @@ isolated_execute :: proc(job: Kernel_Job) -> ([]f32, string) {
 	if posix.pipe(&req_fds) != .OK {
 		return nil, strings.clone("Futhark: failed to create worker request pipe")
 	}
+	for fd in req_fds {
+		if cerr := set_cloexec(fd); cerr != "" {
+			_ = posix.close(req_fds[0])
+			_ = posix.close(req_fds[1])
+			return nil, cerr
+		}
+	}
 	resp_fds: [2]posix.FD
 	if posix.pipe(&resp_fds) != .OK {
 		_ = posix.close(req_fds[0])
 		_ = posix.close(req_fds[1])
 		return nil, strings.clone("Futhark: failed to create worker response pipe")
+	}
+	for fd in resp_fds {
+		if cerr := set_cloexec(fd); cerr != "" {
+			_ = posix.close(req_fds[0])
+			_ = posix.close(req_fds[1])
+			_ = posix.close(resp_fds[0])
+			_ = posix.close(resp_fds[1])
+			return nil, cerr
+		}
 	}
 	pid: posix.pid_t = 0
 	if serr := spawn_worker(worker_path, req_fds, resp_fds, &pid); serr != "" {
@@ -1102,11 +1141,106 @@ worker_main :: proc() {
 	}
 }
 
+// Kernel provider execution contract ------------------------------------------
+
+@(private = "file")
+bytes_to_f32_copy :: proc(src: []u8) -> []f32 {
+	if len(src) == 0 {
+		return make([]f32, 0)
+	}
+	out := make([]f32, len(src) / size_of(f32))
+	mem.copy(raw_data(out), raw_data(src), len(src))
+	return out
+}
+
+@(private = "file")
+futhark_execute_kernel :: proc(req: ^core.Kernel_Request) -> (core.Kernel_Result, string) {
+	if req.dtype != .F32 {
+		return {}, strings.clone("Futhark kernel provider: only F32 kernels are supported")
+	}
+	job := Kernel_Job{alpha = req.alpha}
+	switch req.op {
+	case .Vector_Add:
+		job.kind = .Vector_Add
+		job.a = bytes_to_f32_copy(req.inputs[0])
+		job.b = bytes_to_f32_copy(req.inputs[1])
+	case .Saxpy:
+		job.kind = .Saxpy
+		job.a = bytes_to_f32_copy(req.inputs[0])
+		job.b = bytes_to_f32_copy(req.inputs[1])
+	case .Row_Sum:
+		job.kind = .Row_Sum
+		job.a = bytes_to_f32_copy(req.inputs[0])
+		job.m = req.m
+		job.n = req.n
+	case .Matmul:
+		job.kind = .Matmul
+		job.a = bytes_to_f32_copy(req.inputs[0])
+		job.b = bytes_to_f32_copy(req.inputs[1])
+		job.m = req.m
+		job.k = req.k
+		job.n = req.n
+	}
+	defer {
+		if job.a != nil { delete(job.a) }
+		if job.b != nil { delete(job.b) }
+	}
+	if verr := validate_job(job); verr != "" {
+		return {}, verr
+	}
+	values, err := isolated_execute(job)
+	if err != "" {
+		return {}, err
+	}
+	defer delete(values)
+	if len(req.out_shape) > 64 {
+		return {}, strings.clone("Futhark kernel provider: output rank exceeds 64")
+	}
+	out_bytes := make([]u8, len(values) * size_of(f32))
+	if len(values) > 0 {
+		mem.copy(raw_data(out_bytes), raw_data(values), len(values) * size_of(f32))
+	}
+	out := core.Kernel_Result{
+		provider_id = "futhark",
+		op = req.op,
+		dtype = req.dtype,
+		device = req.device,
+		rank = len(req.out_shape),
+		numel = i64(len(values)),
+		data = out_bytes,
+	}
+	for i in 0 ..< out.rank {
+		out.shape[i] = req.out_shape[i]
+	}
+	return out, ""
+}
+
+@(private = "file")
+kernel_dispatch_f32 :: proc(provider_id: string, req: ^core.Kernel_Request) -> ([]f32, string) {
+	res, err := core.kernel_dispatch(provider_id, req)
+	if err != "" {
+		return nil, err
+	}
+	defer core.kernel_result_destroy(&res)
+	n := int(res.numel)
+	out := make([]f32, n)
+	if n > 0 {
+		mem.copy(raw_data(out), raw_data(res.data), n * size_of(f32))
+	}
+	return out, ""
+}
+
 // Slice kernels ---------------------------------------------------------------
 
 try_vector_add :: proc(ctx: ^Context, a, b: []f32) -> ([]f32, string) {
 	_ = ctx
-	return isolated_execute(Kernel_Job{kind = .Vector_Add, a = a, b = b})
+	shape := [1]i64{i64(len(a))}
+	req := core.Kernel_Request{
+		op = .Vector_Add, dtype = .F32, device = {},
+		inputs = [2][]u8{mem.slice_to_bytes(a), mem.slice_to_bytes(b)},
+		input_count = 2, out_shape = shape[:],
+	}
+	return kernel_dispatch_f32("futhark", &req)
 }
 
 try_vector_add_isolated :: proc(a, b: []f32) -> ([]f32, string) {
@@ -1123,7 +1257,13 @@ vector_add :: proc(ctx: ^Context, a, b: []f32) -> []f32 {
 
 try_saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> ([]f32, string) {
 	_ = ctx
-	return isolated_execute(Kernel_Job{kind = .Saxpy, alpha = alpha, a = x, b = y})
+	shape := [1]i64{i64(len(x))}
+	req := core.Kernel_Request{
+		op = .Saxpy, dtype = .F32, device = {},
+		inputs = [2][]u8{mem.slice_to_bytes(x), mem.slice_to_bytes(y)},
+		input_count = 2, out_shape = shape[:], alpha = alpha,
+	}
+	return kernel_dispatch_f32("futhark", &req)
 }
 
 saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> []f32 {
@@ -1136,7 +1276,13 @@ saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> []f32 {
 
 try_row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> ([]f32, string) {
 	_ = ctx
-	return isolated_execute(Kernel_Job{kind = .Row_Sum, a = data, m = m, n = n})
+	shape := [1]i64{m}
+	req := core.Kernel_Request{
+		op = .Row_Sum, dtype = .F32, device = {},
+		inputs = [2][]u8{mem.slice_to_bytes(data), nil},
+		input_count = 1, out_shape = shape[:], m = m, n = n,
+	}
+	return kernel_dispatch_f32("futhark", &req)
 }
 
 row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> []f32 {
@@ -1149,7 +1295,13 @@ row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> []f32 {
 
 try_matmul_2d :: proc(ctx: ^Context, a, b: []f32, m, k, n: i64) -> ([]f32, string) {
 	_ = ctx
-	return isolated_execute(Kernel_Job{kind = .Matmul, a = a, b = b, m = m, k = k, n = n})
+	shape := [2]i64{m, n}
+	req := core.Kernel_Request{
+		op = .Matmul, dtype = .F32, device = {},
+		inputs = [2][]u8{mem.slice_to_bytes(a), mem.slice_to_bytes(b)},
+		input_count = 2, out_shape = shape[:], m = m, k = k, n = n,
+	}
+	return kernel_dispatch_f32("futhark", &req)
 }
 
 matmul_2d :: proc(ctx: ^Context, a, b: []f32, m, k, n: i64) -> []f32 {
@@ -1180,20 +1332,11 @@ validate_tensor_pair :: proc(a, b: torch.Tensor, kernel_name: string) -> string 
 }
 
 try_vector_add_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> (torch.Tensor, string) {
+	_ = ctx
 	if verr := validate_tensor_pair(a, b, "vector_add"); verr != "" {
 		return torch.Tensor{}, verr
 	}
-	a_data := torch.to_f32_slice(a)
-	defer delete(a_data)
-	b_data := torch.to_f32_slice(b)
-	defer delete(b_data)
-	result_data, kerr := try_vector_add(ctx, a_data, b_data)
-	if kerr != "" {
-		return torch.Tensor{}, kerr
-	}
-	defer delete(result_data)
-	result_shape := []i64{i64(len(result_data))}
-	tid, err := core.op_futhark_add_result(a.id, b.id, result_data, result_shape)
+	tid, err := core.op_kernel_vector_add("futhark", a.id, b.id)
 	if err != "" {
 		return torch.Tensor{}, err
 	}
@@ -1209,20 +1352,11 @@ vector_add_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
 }
 
 try_saxpy_tensor :: proc(ctx: ^Context, alpha: f32, x, y: torch.Tensor) -> (torch.Tensor, string) {
+	_ = ctx
 	if verr := validate_tensor_pair(x, y, "saxpy"); verr != "" {
 		return torch.Tensor{}, verr
 	}
-	x_data := torch.to_f32_slice(x)
-	defer delete(x_data)
-	y_data := torch.to_f32_slice(y)
-	defer delete(y_data)
-	result_data, kerr := try_saxpy(ctx, alpha, x_data, y_data)
-	if kerr != "" {
-		return torch.Tensor{}, kerr
-	}
-	defer delete(result_data)
-	result_shape := []i64{i64(len(result_data))}
-	tid, err := core.op_futhark_saxpy_result(alpha, x.id, y.id, result_data, result_shape)
+	tid, err := core.op_kernel_saxpy("futhark", alpha, x.id, y.id)
 	if err != "" {
 		return torch.Tensor{}, err
 	}
@@ -1238,20 +1372,11 @@ saxpy_tensor :: proc(ctx: ^Context, alpha: f32, x, y: torch.Tensor) -> torch.Ten
 }
 
 try_row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> (torch.Tensor, string) {
+	_ = ctx
 	if torch.dtype(t) != .F32 || torch.rank(t) != 2 {
 		return torch.Tensor{}, strings.clone("Futhark row_sum_tensor: input must be a 2-D F32 tensor")
 	}
-	dims := torch.shape(t)
-	defer delete(dims)
-	data := torch.to_f32_slice(t)
-	defer delete(data)
-	result_data, kerr := try_row_sum_2d(ctx, data, dims[0], dims[1])
-	if kerr != "" {
-		return torch.Tensor{}, kerr
-	}
-	defer delete(result_data)
-	result_shape := []i64{dims[0]}
-	tid, err := core.op_futhark_row_sum_result(t.id, result_data, result_shape)
+	tid, err := core.op_kernel_row_sum("futhark", t.id)
 	if err != "" {
 		return torch.Tensor{}, err
 	}
@@ -1267,6 +1392,7 @@ row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> torch.Tensor {
 }
 
 try_matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> (torch.Tensor, string) {
+	_ = ctx
 	if torch.dtype(a) != .F32 || torch.dtype(b) != .F32 {
 		return torch.Tensor{}, strings.clone("Futhark matmul_tensor: inputs must have dtype F32")
 	}
@@ -1283,17 +1409,7 @@ try_matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> (torch.Tensor, s
 	if a_dims[1] != b_dims[0] {
 		return torch.Tensor{}, strings.clone("Futhark matmul_tensor: inner dimensions must match")
 	}
-	a_data := torch.to_f32_slice(a)
-	defer delete(a_data)
-	b_data := torch.to_f32_slice(b)
-	defer delete(b_data)
-	result_data, kerr := try_matmul_2d(ctx, a_data, b_data, a_dims[0], a_dims[1], b_dims[1])
-	if kerr != "" {
-		return torch.Tensor{}, kerr
-	}
-	defer delete(result_data)
-	result_shape := []i64{a_dims[0], b_dims[1]}
-	tid, err := core.op_futhark_matmul_result(a.id, b.id, result_data, result_shape)
+	tid, err := core.op_kernel_matmul("futhark", a.id, b.id)
 	if err != "" {
 		return torch.Tensor{}, err
 	}
