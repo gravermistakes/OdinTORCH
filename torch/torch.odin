@@ -55,8 +55,16 @@ provider_of :: proc(t: Tensor) -> Provider {
 	return .Native_CPU if e.backend == .Native_CPU else .LibTorch
 }
 
-provider_capabilities :: proc(p: Provider) -> core.Provider_Capabilities {
-	caps, ok := core.provider_capabilities_for(provider_backend(p))
+provider_storage_capabilities :: proc(p: Provider) -> core.Storage_Capabilities {
+	caps, ok := core.provider_storage_capabilities_for(provider_backend(p))
+	if !ok {
+		panic("OdinTORCH: requested provider is not registered")
+	}
+	return caps
+}
+
+provider_kernel_capabilities :: proc(p: Provider) -> core.Kernel_Capabilities {
+	caps, ok := core.provider_kernel_capabilities_for(provider_backend(p))
 	if !ok {
 		panic("OdinTORCH: requested provider is not registered")
 	}

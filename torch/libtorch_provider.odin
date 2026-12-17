@@ -266,6 +266,37 @@ libtorch_execute :: proc(req: ^core.Exec_Request) -> (core.Tensor_Id, string) {
 }
 
 @(private = "file")
+libtorch_inspect_output :: proc(tid: core.Tensor_Id) -> (core.Actual_Output_Metadata, string) {
+	m := core.Actual_Output_Metadata{}
+	e, ok := core.get_tensor(tid)
+	if !ok {
+		return m, strings.clone("OdinTORCH: LibTorch provider cannot inspect stale tensor")
+	}
+	ah, herr := libtorch_handle_of(e)
+	if herr != "" {
+		return m, herr
+	}
+	cm := OT_Tensor_Metadata{}
+	if !ot_tensor_inspect_metadata(ah, &cm) {
+		return m, libtorch_error_string()
+	}
+	if cm.rank < 0 || cm.rank > 64 {
+		return m, strings.clone("OdinTORCH: LibTorch reported invalid metadata rank")
+	}
+	m.backend = .LibTorch
+	m.dtype = core.DType(cm.dtype)
+	m.device = core.Device{kind = core.Device_Kind(cm.device_kind), index = i32(cm.device_index)}
+	m.rank = int(cm.rank)
+	m.offset = cm.storage_offset
+	m.numel = cm.numel
+	for i in 0 ..< m.rank {
+		m.shape[i] = cm.shape[i]
+		m.strides[i] = cm.strides[i]
+	}
+	return m, ""
+}
+
+@(private = "file")
 libtorch_copy_bytes :: proc(t: ^core.Tensor_Entry, out: []u8) -> string {
 	ah, herr := libtorch_handle_of(t)
 	if herr != "" { return herr }
@@ -289,17 +320,34 @@ libtorch_mutate_zero :: proc(t: ^core.Tensor_Entry) -> string {
 }
 
 @(private = "file")
-libtorch_capabilities :: proc "contextless" () -> core.Provider_Capabilities {
-	return core.Provider_Capabilities{
-		name = "LibTorch CPU (C ABI v1 primitives)",
-		kind = .LibTorch,
+libtorch_storage_capabilities :: proc "contextless" () -> core.Storage_Capabilities {
+	return core.Storage_Capabilities{
+		name = "LibTorch CPU storage (C ABI v1)",
+		backend = .LibTorch,
 		supports_f32 = true,
 		supports_f64 = true,
 		supports_i64 = true,
 		supports_i32 = true,
+		supports_copy_bytes = true,
+		supports_mutate_zero = true,
+	}
+}
+
+@(private = "file")
+libtorch_kernel_capabilities :: proc "contextless" () -> core.Kernel_Capabilities {
+	return core.Kernel_Capabilities{
+		name = "LibTorch CPU kernels (C ABI v1)",
+		provider_id = "libtorch_cpu",
+		supports_f32 = true,
+		supports_f64 = true,
+		supports_i64 = true,
+		supports_i32 = true,
+		supports_elementwise = true,
+		supports_scalar = true,
+		supports_matmul = true,
+		supports_reductions = true,
 		supports_grad = true,
-		supports_isolated_failure = false,
-		supports_compute = true,
+		failure_isolation = false,
 	}
 }
 
@@ -307,10 +355,12 @@ libtorch_capabilities :: proc "contextless" () -> core.Provider_Capabilities {
 libtorch_provider_ops :: proc "contextless" () -> core.Provider_Ops {
 	return core.Provider_Ops{
 		backend = .LibTorch,
-		capabilities = libtorch_capabilities,
+		storage_capabilities = libtorch_storage_capabilities,
+		kernel_capabilities = libtorch_kernel_capabilities,
 		execute = libtorch_execute,
 		copy_bytes = libtorch_copy_bytes,
 		mutate_zero = libtorch_mutate_zero,
+		inspect_output = libtorch_inspect_output,
 	}
 }
 

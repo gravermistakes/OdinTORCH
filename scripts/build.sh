@@ -33,7 +33,7 @@ done
 
 mkdir -p "${BUILD}/lib" "${BUILD}/generated" "${BUILD}/bin"
 
-echo "[1/4] Configuring and building the LibTorch C++ bridge"
+echo "[1/5] Configuring and building the LibTorch C++ bridge"
 "$CMAKE" -S "$ROOT" -B "${BUILD}/cmake" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="${LIBTORCH_ROOT}"
@@ -53,7 +53,7 @@ case "$FUTHARK_BACKEND" in
     ;;
 esac
 
-echo "[2/4] Generating and compiling the Futhark kernel library (backend: ${FUTHARK_BACKEND})"
+echo "[2/5] Generating and compiling the Futhark kernel library (backend: ${FUTHARK_BACKEND})"
 "$FUTHARK" "$FUTHARK_BACKEND" --library \
   -o "${BUILD}/generated/odintorch_kernels" \
   "${ROOT}/kernels/vector_ops.fut"
@@ -62,14 +62,23 @@ echo "[2/4] Generating and compiling the Futhark kernel library (backend: ${FUTH
   -o "${BUILD}/lib/libodintorch_kernels.so" \
   "${FUTHARK_LINK_LIBS[@]}"
 
-echo "[3/4] Building the Odin test binary"
+LINK_FLAGS="-L${BUILD}/lib -Wl,-rpath,${BUILD}/lib -Wl,-rpath,${LIBTORCH_ROOT}/lib"
+
+echo "[3/5] Building the independently spawned Futhark containment worker"
+"$ODIN" build "${ROOT}/futhark/worker" \
+  -collection:odintorch="${ROOT}" \
+  -out:"${BUILD}/bin/odintorch_futhark_worker" \
+  -extra-linker-flags:"${LINK_FLAGS}"
+
+echo "[4/5] Building the Odin test binary"
 "$ODIN" build "${ROOT}/tests/odin" \
   -collection:odintorch="${ROOT}" \
   -out:"${BUILD}/bin/odintorch_odin_tests" \
-  -extra-linker-flags:"-L${BUILD}/lib -Wl,-rpath,${BUILD}/lib -Wl,-rpath,${LIBTORCH_ROOT}/lib"
+  -extra-linker-flags:"${LINK_FLAGS}"
 
-echo "[4/4] Build complete"
+echo "[5/5] Build complete"
 echo "  bridge: ${BUILD}/lib/libodintorch.so"
 echo "  futhark kernels: ${BUILD}/lib/libodintorch_kernels.so"
+echo "  futhark worker: ${BUILD}/bin/odintorch_futhark_worker"
 echo "  odin test binary: ${BUILD}/bin/odintorch_odin_tests"
 echo "  next: ./scripts/test.sh"

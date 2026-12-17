@@ -188,7 +188,7 @@ subtest 'Requirement 4: Futhark containment on all supported paths' => sub {
         my @got = map { 0 + $_ } @{$p->{results}{result} || []};
         my @want = @{$normal{$mode}};
         is(scalar(@got), scalar(@want), "normal $mode result count") and
-        ok(!grep { abs($got[$_] - $want[$_]) > 1e-5 } 0 .. $#want, "normal $mode values");
+        ok(!grep({ abs($got[$_] - $want[$_]) > 1e-5 } 0 .. $#want), "normal $mode values");
 
         my ($orc, $oout) = run_probe($exe, $mode, $oom);
         # oom injection activates only in the isolated worker child.

@@ -19,8 +19,9 @@ my $rpath = "-Wl,-rpath,$lib" . ($lt ? " -Wl,-rpath,$lt" : '');
 sub build_probe {
     my ($name, $dir, $extra) = @_;
     my $out = "$root/build/bin/$name";
-    $extra //= "-L$lib $rpath";
-    my $cmd = "$odin build $dir -collection:odintorch=$root -out:$out -extra-linker-flags:\"$extra\" 2>&1";
+    $extra = "-L$lib $rpath" unless defined $extra;
+    my $flags = length($extra) ? " -extra-linker-flags:\"$extra\"" : '';
+    my $cmd = "$odin build $dir -collection:odintorch=$root -out:$out$flags 2>&1";
     my $log = `$cmd`;
     return ($? >> 8, $out, $log);
 }

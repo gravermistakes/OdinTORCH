@@ -7,7 +7,7 @@ use Getopt::Long qw(GetOptions);
 use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use lib abs_path(dirname(__FILE__)) . '/verification';
-use Observations qw(parse_result_lines parse_obs_lines verify_inventory);
+use Observations qw(parse_result_lines parse_obs_lines verify_inventory compare_observations);
 
 my $backend = 'all';
 GetOptions('backend=s' => \$backend) or die "Usage: $0 [--backend all|c|multicore|native]\n";
@@ -21,82 +21,6 @@ my $odin   = $ENV{ODIN}   || 'odin';
 my $python = $ENV{PYTHON} || 'python3';
 my $cc     = $ENV{CC}     || 'cc';
 my $lt_lib = $ENV{LIBTORCH_ROOT} ? "$ENV{LIBTORCH_ROOT}/lib" : '';
-
-sub is_nan {
-    my ($x) = @_;
-    return $x != $x;
-}
-
-sub is_inf {
-    my ($x) = @_;
-    return !$x ? 0 : (abs($x) == 9**9**9);
-}
-
-sub is_finite {
-    my ($x) = @_;
-    return defined($x) && !is_nan($x) && !is_inf($x);
-}
-
-sub is_neg_zero {
-    my ($x) = @_;
-    return $x == 0 && sprintf("%g", $x) eq '-0';
-}
-
-sub compare_observations {
-    my ($got, $exp, %opts) = @_;
-    my $nan_eq            = $opts{nan_eq}            || 0;
-    my $check_signed_zero = $opts{check_signed_zero} || 0;
-
-    return (0, "dtype mismatch: $got->{dtype} != $exp->{dtype}")
-        if $got->{dtype} ne $exp->{dtype};
-
-    my $gs = join(',', @{$got->{shape}});
-    my $es = join(',', @{$exp->{shape}});
-    return (0, "shape mismatch: [$gs] != [$es]") if $gs ne $es;
-
-    my $gv = $got->{values};
-    my $ev = $exp->{values};
-    return (0, "count mismatch: " . scalar(@$gv) . " != " . scalar(@$ev))
-        if scalar(@$gv) != scalar(@$ev);
-
-    my $is_float = ($exp->{dtype} eq 'f32' || $exp->{dtype} eq 'f64');
-    my $tol = defined($opts{tol}) ? $opts{tol}
-            : ($exp->{dtype} eq 'f32' ? 1e-5 : 1e-10);
-    my $max_err = 0.0;
-
-    for my $i (0 .. $#$ev) {
-        my ($a, $b) = ($gv->[$i], $ev->[$i]);
-        if (!$is_float) {
-            return (0, "integer mismatch at $i: $a != $b") if $a != $b;
-            next;
-        }
-        if (is_nan($a) || is_nan($b)) {
-            if ($nan_eq && is_nan($a) && is_nan($b)) {
-                next;
-            }
-            return (0, "NaN mismatch at $i: got=$a exp=$b");
-        }
-        if (is_inf($a) || is_inf($b)) {
-            if ($a == $b) {
-                next;
-            }
-            return (0, "Inf mismatch at $i: got=$a exp=$b");
-        }
-        if ($check_signed_zero && $a == 0 && $b == 0) {
-            if (is_neg_zero($a) != is_neg_zero($b)) {
-                return (0, "signed zero mismatch at $i");
-            }
-        }
-        my $abs_err = abs($a - $b);
-        my $bound   = $tol + $tol * abs($b);
-        if ($abs_err > $bound) {
-            return (0, sprintf("float mismatch at $i: got=%.17g exp=%.17g err=%.3e > %.3e",
-                               $a, $b, $abs_err, $bound));
-        }
-        $max_err = $abs_err if $abs_err > $max_err;
-    }
-    return (1, $max_err);
-}
 
 # 1. Comparator self-tests (CI07) ---------------------------------------------
 subtest 'Perl comparator self-tests (CI07)' => sub {

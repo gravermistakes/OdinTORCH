@@ -83,16 +83,32 @@ The architectural convergence work merged from `main` (through Raccoon's
   lifecycle run on both providers.
 - **Semantic ownership:** shape, dtype, layout, broadcasting and device
   semantics are validated and recorded in Odin before provider execution;
-  providers return to the requested output contract.
+  registered contract metadata and independently inspected actual provider
+  output (`Actual_Output_Metadata`) are both checked against Odin-owned
+  expectations. Provider metadata is verification input only.
+- **Native integer exactness:** Native_CPU has dtype-specific integer paths for
+  binary/unary arithmetic, matmul, reductions, comparisons and index_select,
+  preserving exact I64 values above 2^53 and two's-complement wrapping
+  overflow; no f64 round-trip on those paths.
+- **Registry stability:** chunked heap storage with chunk-pointer array, free
+  lists and generations keeps entry pointers stable across growth; small
+  initial capacities and `Tracking_Allocator` memory diagnostics are verified.
 - **Futhark containment:** all four kernels and all four tensor adapters run
-  in disposable worker processes; `try_*` returns contained errors and normal
-  wrappers panic with them.
+  in the independently spawned `odintorch_futhark_worker` executable with
+  bounded non-blocking IPC, monotonic deadlines, checked waitpid/kill/reap and
+  deterministic cleanup; no in-process fork. `try_*` returns contained errors
+  and normal wrappers panic with them.
 - **Verification integrity:** `tests/run.pl` uses independently specified
   38-entry oracle and 30-entry native observation inventories and rejects
-  malformed, duplicate, missing or unexpected results.
-- **Provider abstraction:** `Native_CPU`, LibTorch and Futhark capabilities
-  are exposed through the Odin execution contract and kernel capability
-  description rather than separate policy frameworks.
+  malformed, duplicate, missing or unexpected results. `Observations.pm`
+  lexically validates numeric tokens before conversion and owns exact
+  canonical-string integer comparison; `tests/adversarial/run.pl` covers
+  OT-001..OT-005 and capability separation.
+- **Provider abstraction:** storage capabilities (`Storage_Capabilities`) are
+  separate from computational kernel capabilities (`Kernel_Capabilities`).
+  `Native_CPU`, LibTorch and Futhark use these contracts; Futhark registers as
+  a kernel-only provider through `register_kernel_provider` without storage
+  callbacks, and future BLAS/LAPACK/ROCm/CUDA integrations can do the same.
 - **Documentation accuracy:** `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`,
   `ROADMAP.md`, `AGENTS.md` and `DEVELOPMENT_LOG.md` describe the implemented
   behavior and verified results.
@@ -135,6 +151,15 @@ perl tests/convergence/run.pl
 - **Futhark 0.30.1 lifetime**: `futhark_context_new` marks `cfg->in_use = 1`;
   free the context before the config. Always call `futhark_context_sync` before
   reading outputs.
+- **Futhark containment**: do not reintroduce in-process `fork`; run kernels in
+  `build/bin/odintorch_futhark_worker` via `posix_spawn` with bounded deadline
+  (`OT_FUTHARK_TIMEOUT_MS`), checked `waitpid`, kill/reap on timeout and closed
+  pipes. Worker fault shims detect `OT_FUTHARK_WORKER_PROCESS=1`.
+- **Registry**: never replace chunked stable storage with a flat dynamic array
+  plus reserve; entry pointers must survive growth. Release chunks in
+  `registry_shutdown`.
+- **Observations**: never coerce tokens with `0 + $_` before lexical validation;
+  integer observations must compare as exact canonical decimal strings.
 - **Odin keywords**: `cast` is a keyword; do not use it as a variable name.
 - **Keep the log honest**: Record reproduced failures, failed experiments, and
   exact test counts in `DEVELOPMENT_LOG.md`.

@@ -12,8 +12,11 @@ package futhark
 import "core:c"
 import "core:c/libc"
 import "core:fmt"
+import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 import "odintorch:core"
 import "odintorch:torch"
 
@@ -47,36 +50,40 @@ foreign kernels {
 	futhark_entry_matmul_f32 :: proc(ctx: ^Futhark_Context_Handle, out: ^^Futhark_Array_Handle, m: i64, k: i64, n: i64, a: ^Futhark_Array_Handle, b: ^Futhark_Array_Handle) -> c.int ---
 }
 
-// Futhark_Capabilities describes the supported kernel contract and its
-// containment guarantee.
-Futhark_Capabilities :: struct {
-	name:                string,
-	supports_f32:        bool,
-	supports_f64:        bool,
-	supports_i64:        bool,
-	supports_i32:        bool,
-	supports_grad:       bool,
-	failure_isolation:   bool,
-	supports_vector_add: bool,
-	supports_saxpy:      bool,
-	supports_row_sum:    bool,
-	supports_matmul:     bool,
-}
+// Futhark is a computational kernel provider, not a tensor-storage provider.
+// Its capabilities describe the kernel contract and containment guarantee.
+Futhark_Capabilities :: core.Kernel_Capabilities
 
-capabilities :: proc() -> Futhark_Capabilities {
-	return Futhark_Capabilities{
+capabilities :: proc "contextless" () -> core.Kernel_Capabilities {
+	return core.Kernel_Capabilities{
 		name = "Futhark 0.30.1 isolated F32 kernels",
+		provider_id = "futhark",
 		supports_f32 = true,
 		supports_f64 = false,
 		supports_i64 = false,
 		supports_i32 = false,
+		supports_elementwise = true,
+		supports_scalar = true,
+		supports_matmul = true,
+		supports_reductions = true,
 		supports_grad = true,
 		failure_isolation = true,
 		supports_vector_add = true,
 		supports_saxpy = true,
 		supports_row_sum = true,
-		supports_matmul = true,
 	}
+}
+
+futhark_kernel_ops :: proc "contextless" () -> core.Kernel_Provider_Ops {
+	return core.Kernel_Provider_Ops{
+		provider_id = "futhark",
+		capabilities = capabilities,
+	}
+}
+
+@(init)
+init_futhark_kernel_provider :: proc "contextless" () {
+	_ = core.register_kernel_provider(futhark_kernel_ops())
 }
 
 // Context owns a Futhark runtime context and its config. Zero value is
@@ -339,39 +346,463 @@ validate_job :: proc(job: Kernel_Job) -> string {
 }
 
 // Process containment ---------------------------------------------------------
+//
+// Kernels run in an independently spawned worker executable. The parent talks
+// to it over bounded, non-blocking pipes with a monotonic deadline, checks all
+// waitpid results, kills and reaps the worker on timeout or failure, and closes
+// every pipe endpoint deterministically. No fork() occurs in a multithreaded
+// parent process.
+
+WORKER_PROTOCOL_MAGIC :: u32(0x4f544657) // "OTFW"
+WORKER_PROTOCOL_VERSION :: u32(1)
+REQUEST_HEADER_SIZE :: 64
+RESPONSE_HEADER_SIZE :: 32
+MAX_WORKER_MESSAGE :: 4096
+DEFAULT_WORKER_TIMEOUT_MS :: 10000
+MAX_WORKER_TIMEOUT_MS :: 600000
 
 @(private = "file")
-write_all_fd :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> bool {
+Foreign_Spawn_File_Actions :: struct #align(8) {
+	_opaque: [256]u8,
+}
+
+foreign import spawn_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign spawn_libc {
+	posix_spawn_file_actions_init :: proc(actions: ^Foreign_Spawn_File_Actions) -> c.int ---
+	posix_spawn_file_actions_destroy :: proc(actions: ^Foreign_Spawn_File_Actions) -> c.int ---
+	posix_spawn_file_actions_adddup2 :: proc(actions: ^Foreign_Spawn_File_Actions, fd: c.int, newfd: c.int) -> c.int ---
+	posix_spawn_file_actions_addclose :: proc(actions: ^Foreign_Spawn_File_Actions, fd: c.int) -> c.int ---
+}
+
+@(private = "file")
+put_u32_le :: proc(buf: []u8, off: int, v: u32) {
+	buf[off] = u8(v)
+	buf[off + 1] = u8(v >> 8)
+	buf[off + 2] = u8(v >> 16)
+	buf[off + 3] = u8(v >> 24)
+}
+
+@(private = "file")
+put_i64_le :: proc(buf: []u8, off: int, v: i64) {
+	u := u64(v)
+	for i in 0 ..< 8 {
+		buf[off + i] = u8(u >> uint(8 * i))
+	}
+}
+
+@(private = "file")
+put_f32_le :: proc(buf: []u8, off: int, v: f32) {
+	put_u32_le(buf, off, transmute(u32)v)
+}
+
+@(private = "file")
+get_u32_le :: proc(buf: []u8, off: int) -> u32 {
+	return u32(buf[off]) | (u32(buf[off + 1]) << 8) | (u32(buf[off + 2]) << 16) | (u32(buf[off + 3]) << 24)
+}
+
+@(private = "file")
+get_i64_le :: proc(buf: []u8, off: int) -> i64 {
+	u: u64 = 0
+	for i in 0 ..< 8 {
+		u |= u64(buf[off + i]) << uint(8 * i)
+	}
+	return i64(u)
+}
+
+@(private = "file")
+get_f32_le :: proc(buf: []u8, off: int) -> f32 {
+	return transmute(f32)get_u32_le(buf, off)
+}
+
+@(private = "file")
+kernel_kind_id :: proc(kind: Kernel_Kind) -> u32 {
+	switch kind {
+	case .Vector_Add: return 1
+	case .Saxpy:      return 2
+	case .Row_Sum:    return 3
+	case .Matmul:     return 4
+	}
+	return 0
+}
+
+@(private = "file")
+kernel_kind_from_id :: proc(id: u32) -> (Kernel_Kind, bool) {
+	switch id {
+	case 1: return .Vector_Add, true
+	case 2: return .Saxpy, true
+	case 3: return .Row_Sum, true
+	case 4: return .Matmul, true
+	}
+	return .Vector_Add, false
+}
+
+@(private = "file")
+job_dims :: proc(job: Kernel_Job) -> (dim_a, dim_b, dim_c: i64) {
+	switch job.kind {
+	case .Vector_Add, .Saxpy:
+		return i64(len(job.a)), 0, 0
+	case .Row_Sum:
+		return job.m, job.n, 0
+	case .Matmul:
+		return job.m, job.k, job.n
+	}
+	return 0, 0, 0
+}
+
+@(private = "file")
+worker_job_counts :: proc(kind: Kernel_Kind, dim_a, dim_b, dim_c: i64) -> (in_count, out_count: i64, ok: bool) {
+	max_elems := i64(max(int) / size_of(f32))
+	if dim_a < 0 || dim_b < 0 || dim_c < 0 {
+		return 0, 0, false
+	}
+	switch kind {
+	case .Vector_Add, .Saxpy:
+		if dim_a > max_elems / 2 {
+			return 0, 0, false
+		}
+		return dim_a * 2, dim_a, true
+	case .Row_Sum:
+		if dim_a != 0 && dim_b > max_elems / dim_a {
+			return 0, 0, false
+		}
+		return dim_a * dim_b, dim_a, true
+	case .Matmul:
+		if dim_a != 0 && dim_b > max_elems / dim_a {
+			return 0, 0, false
+		}
+		if dim_b != 0 && dim_c > max_elems / dim_b {
+			return 0, 0, false
+		}
+		if dim_a != 0 && dim_c > max_elems / dim_a {
+			return 0, 0, false
+		}
+		return dim_a * dim_b + dim_b * dim_c, dim_a * dim_c, true
+	}
+	return 0, 0, false
+}
+
+@(private = "file")
+worker_timeout_ms :: proc() -> (int, string) {
+	buf: [64]u8
+	value, err := os.lookup_env(buf[:], "OT_FUTHARK_TIMEOUT_MS")
+	if len(value) == 0 {
+		return DEFAULT_WORKER_TIMEOUT_MS, ""
+	}
+	if err != nil {
+		return 0, strings.clone("Futhark: invalid OT_FUTHARK_TIMEOUT_MS (expected 1..600000)")
+	}
+	parsed, ok := strconv.parse_i64_of_base(value, 10)
+	if !ok || parsed <= 0 || parsed > MAX_WORKER_TIMEOUT_MS {
+		return 0, strings.clone("Futhark: invalid OT_FUTHARK_TIMEOUT_MS (expected 1..600000)")
+	}
+	return int(parsed), ""
+}
+
+@(private = "file")
+discover_worker :: proc() -> (string, string) {
+	buf: [1024]u8
+	if value, err := os.lookup_env(buf[:], "ODINTORCH_FUTHARK_WORKER"); err == nil && len(value) > 0 {
+		return strings.clone(value), ""
+	}
+	dir, derr := os.get_executable_directory(context.allocator)
+	if derr == nil {
+		joined, jerr := os.join_path({dir, "odintorch_futhark_worker"}, context.allocator)
+		delete(dir)
+		if jerr == nil {
+			if os.is_file(joined) {
+				return joined, ""
+			}
+			delete(joined)
+		}
+	} else {
+		delete(dir)
+	}
+	fallback := "build/bin/odintorch_futhark_worker"
+	if os.is_file(fallback) {
+		return strings.clone(fallback), ""
+	}
+	return "", strings.clone("Futhark: containment worker executable not found (set ODINTORCH_FUTHARK_WORKER)")
+}
+
+@(private = "file")
+close_if_open :: proc(fd: ^posix.FD) {
+	if fd^ >= 0 {
+		_ = posix.close(fd^)
+		fd^ = posix.FD(-1)
+	}
+}
+
+@(private = "file")
+free_cstring :: proc(c: cstring) {
+	if c != nil {
+		free(rawptr(c))
+	}
+}
+
+@(private = "file")
+spawn_worker :: proc(path: string, req_fds, resp_fds: [2]posix.FD, out_pid: ^posix.pid_t) -> string {
+	path_c, path_err := strings.clone_to_cstring(path, context.allocator)
+	if path_err != nil {
+		return strings.clone("Futhark: failed to allocate worker path")
+	}
+	defer free_cstring(path_c)
+	worker_flag, flag_err := strings.clone_to_cstring("OT_FUTHARK_WORKER_PROCESS=1", context.allocator)
+	if flag_err != nil {
+		return strings.clone("Futhark: failed to allocate worker environment")
+	}
+	defer free_cstring(worker_flag)
+
+	argv := [2]cstring{path_c, nil}
+	env_count := 0
+	for posix.environ[env_count] != nil {
+		env_count += 1
+	}
+	env_entries := make([]cstring, env_count + 2)
+	defer delete(env_entries)
+	out_i := 0
+	for i in 0 ..< env_count {
+		entry := posix.environ[i]
+		s := string(entry)
+		if strings.has_prefix(s, "OT_FUTHARK_WORKER_PROCESS=") {
+			continue
+		}
+		env_entries[out_i] = entry
+		out_i += 1
+	}
+	env_entries[out_i] = worker_flag
+	out_i += 1
+	env_entries[out_i] = nil
+
+	actions: Foreign_Spawn_File_Actions
+	if rc := posix_spawn_file_actions_init(&actions); rc != 0 {
+		return fmt.aprintf("Futhark: failed to initialize spawn actions (status %d)", int(rc))
+	}
+	defer _ = posix_spawn_file_actions_destroy(&actions)
+	if rc := posix_spawn_file_actions_adddup2(&actions, c.int(req_fds[0]), 0); rc != 0 {
+		return fmt.aprintf("Futhark: failed to add spawn stdin action (status %d)", int(rc))
+	}
+	if rc := posix_spawn_file_actions_adddup2(&actions, c.int(resp_fds[1]), 1); rc != 0 {
+		return fmt.aprintf("Futhark: failed to add spawn stdout action (status %d)", int(rc))
+	}
+	for fd in ([4]posix.FD{req_fds[0], req_fds[1], resp_fds[0], resp_fds[1]}) {
+		if rc := posix_spawn_file_actions_addclose(&actions, c.int(fd)); rc != 0 {
+			return fmt.aprintf("Futhark: failed to add spawn close action (status %d)", int(rc))
+		}
+	}
+	pid: posix.pid_t = 0
+	errno := posix.posix_spawn(&pid, path_c, rawptr(&actions), nil, cast([^]cstring)&argv[0], cast([^]cstring)raw_data(env_entries))
+	if errno != .NONE {
+		return fmt.aprintf("Futhark: failed to spawn isolated worker (errno %d)", int(errno))
+	}
+	out_pid^ = pid
+	return ""
+}
+
+@(private = "file")
+set_nonblocking :: proc(fd: posix.FD) -> string {
+	flags := posix.fcntl(fd, .GETFL)
+	if flags < 0 {
+		return fmt.aprintf("Futhark: isolated worker fcntl(GETFL) failed (errno %d)", int(posix.get_errno()))
+	}
+	if posix.fcntl(fd, .SETFL, flags | i32(posix.O_NONBLOCK)) < 0 {
+		return fmt.aprintf("Futhark: isolated worker fcntl(SETFL) failed (errno %d)", int(posix.get_errno()))
+	}
+	return ""
+}
+
+@(private = "file")
+reap_worker :: proc(pid: posix.pid_t) -> (status: c.int, err: string) {
+	for {
+		w := posix.waitpid(pid, &status, {})
+		if w == pid {
+			return status, ""
+		}
+		if w < 0 {
+			e := posix.get_errno()
+			if e == .EINTR {
+				continue
+			}
+			return 0, fmt.aprintf("Futhark: waitpid failed for isolated worker %d (errno %d)", int(pid), int(e))
+		}
+		return 0, fmt.aprintf("Futhark: waitpid returned unexpected state for isolated worker %d", int(pid))
+	}
+}
+
+@(private = "file")
+wait_worker_bounded :: proc(pid: posix.pid_t, start: time.Tick, deadline: time.Duration, timeout_ms: int) -> (status: c.int, timed_out: bool, err: string) {
+	for {
+		status = 0
+		w := posix.waitpid(pid, &status, {.NOHANG})
+		if w == pid {
+			return status, false, ""
+		}
+		if w < 0 {
+			e := posix.get_errno()
+			if e == .EINTR {
+				continue
+			}
+			return 0, false, fmt.aprintf("Futhark: waitpid failed for isolated worker %d (errno %d)", int(pid), int(e))
+		}
+		if time.tick_since(start) >= deadline {
+			kill_result := posix.kill(pid, .SIGKILL)
+			if kill_result != .OK {
+				e := posix.get_errno()
+				if e != .ESRCH {
+					return 0, true, fmt.aprintf("Futhark: failed to terminate isolated worker %d (errno %d)", int(pid), int(e))
+				}
+			}
+			_, rerr := reap_worker(pid)
+			return 0, true, rerr
+		}
+		time.sleep(1 * time.Millisecond)
+	}
+}
+
+@(private = "file")
+poll_timeout_ms :: proc(start: time.Tick, deadline: time.Duration) -> (ms: c.int, expired: bool) {
+	remaining := deadline - time.tick_since(start)
+	if remaining <= 0 {
+		return 0, true
+	}
+	ms64 := (i64(remaining) + 999999) / 1000000
+	if ms64 < 1 {
+		ms64 = 1
+	}
+	if ms64 > 60000 {
+		ms64 = 60000
+	}
+	return c.int(ms64), false
+}
+
+@(private = "file")
+wait_fd_poll :: proc(fd: posix.FD, event: posix.Poll_Event, start: time.Tick, deadline: time.Duration) -> (ready: bool, timed_out: bool, err: string) {
+	for {
+		ms, expired := poll_timeout_ms(start, deadline)
+		if expired {
+			return false, true, ""
+		}
+		pfds: [1]posix.pollfd
+		pfds[0].fd = fd
+		pfds[0].events = event
+		pfds[0].revents = {}
+					r := posix.poll(cast([^]posix.pollfd)&pfds[0], 1, ms)
+
+		if r > 0 {
+			if .NVAL in pfds[0].revents {
+				return false, false, strings.clone("Futhark: isolated worker pipe descriptor is invalid")
+			}
+			if .ERR in pfds[0].revents {
+				return false, false, fmt.aprintf("Futhark: isolated worker pipe error (errno %d)", int(posix.get_errno()))
+			}
+			if (event & pfds[0].revents) != {} {
+				return true, false, ""
+			}
+			if .HUP in pfds[0].revents {
+				return true, false, ""
+			}
+			continue
+		}
+		if r < 0 {
+			if posix.get_errno() == .EINTR {
+				continue
+			}
+			return false, false, fmt.aprintf("Futhark: isolated worker poll failed (errno %d)", int(posix.get_errno()))
+		}
+		if time.tick_since(start) >= deadline {
+			return false, true, ""
+		}
+	}
+}
+
+@(private = "file")
+write_bounded :: proc(fd: posix.FD, buf: rawptr, nbytes: int, start: time.Tick, deadline: time.Duration) -> (timed_out: bool, err: string) {
 	p := cast([^]u8)buf
 	written := 0
 	for written < nbytes {
-		n := posix.write(fd, &p[written], uint(nbytes - written))
-		if n <= 0 {
-			return false
+		ready, to, perr := wait_fd_poll(fd, {.OUT}, start, deadline)
+		if perr != "" {
+			return false, perr
 		}
-		written += int(n)
+		if to {
+			return true, ""
+		}
+		_ = ready
+		n := posix.write(fd, &p[written], uint(nbytes - written))
+		if n > 0 {
+			written += int(n)
+			continue
+		}
+		if n < 0 {
+			e := posix.get_errno()
+			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR {
+				continue
+			}
+			return false, fmt.aprintf("Futhark: isolated worker write failed (errno %d)", int(e))
+		}
+		return false, strings.clone("Futhark: isolated worker request pipe closed")
 	}
-	return true
+	return false, ""
 }
 
 @(private = "file")
-read_all_fd :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> int {
+read_exact_bounded :: proc(fd: posix.FD, buf: rawptr, nbytes: int, start: time.Tick, deadline: time.Duration) -> (total: int, timed_out: bool, err: string) {
 	p := cast([^]u8)buf
-	total := 0
 	for total < nbytes {
-		n := posix.read(fd, &p[total], uint(nbytes - total))
-		if n <= 0 {
-			break
+		_, to, perr := wait_fd_poll(fd, {.IN}, start, deadline)
+		if perr != "" {
+			return total, false, perr
 		}
-		total += int(n)
+		if to {
+			return total, true, ""
+		}
+		n := posix.read(fd, &p[total], uint(nbytes - total))
+		if n > 0 {
+			total += int(n)
+			continue
+		}
+		if n == 0 {
+			return total, false, ""
+		}
+		e := posix.get_errno()
+		if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR {
+			continue
+		}
+		return total, false, fmt.aprintf("Futhark: isolated worker read failed (errno %d)", int(e))
 	}
-	return total
+	return total, false, ""
 }
 
-// isolated_execute runs one kernel job in a disposable child process. The
-// worker creates its own context, computes the result, and writes the bytes
-// through a pipe. Any abort, signal, allocation failure, or short write is
-// converted into an owned error string beginning "Futhark: isolated worker".
+@(private = "file")
+cleanup_worker_after_error :: proc(pid: posix.pid_t, req_w, resp_r: ^posix.FD, start: time.Tick, deadline: time.Duration, timeout_ms: int, base_err: string) -> string {
+	close_if_open(req_w)
+	close_if_open(resp_r)
+	status, to, werr := wait_worker_bounded(pid, start, deadline, timeout_ms)
+	if to {
+		if werr != "" {
+			return werr
+		}
+		return fmt.aprintf("Futhark: isolated worker timed out after %d ms", timeout_ms)
+	}
+	if werr != "" {
+		return werr
+	}
+	if posix.WIFSIGNALED(status) {
+		return fmt.aprintf("Futhark: isolated worker aborted with signal %d", posix.WTERMSIG(status))
+	}
+	if posix.WIFEXITED(status) && posix.WEXITSTATUS(status) != 0 {
+		return fmt.aprintf("Futhark: isolated worker failed (exit %d)", posix.WEXITSTATUS(status))
+	}
+	if base_err != "" {
+		return base_err
+	}
+	return strings.clone("Futhark: isolated worker failed")
+}
+
+// isolated_execute runs one kernel job in an independently spawned worker.
+// Any timeout, abort, signal, allocation failure, or protocol violation becomes
+// an owned error string beginning "Futhark: isolated worker".
 @(private = "file")
 isolated_execute :: proc(job: Kernel_Job) -> ([]f32, string) {
 	if verr := validate_job(job); verr != "" {
@@ -381,40 +812,294 @@ isolated_execute :: proc(job: Kernel_Job) -> ([]f32, string) {
 	if expected_len == 0 {
 		return make([]f32, 0), ""
 	}
-	fds: [2]posix.FD
-	if posix.pipe(&fds) != .OK {
-		return nil, strings.clone("Futhark: failed to create containment pipe")
+	timeout_ms, terr := worker_timeout_ms()
+	if terr != "" {
+		return nil, terr
 	}
-	pid := posix.fork()
-	if pid < 0 {
-		posix.close(fds[0])
-		posix.close(fds[1])
-		return nil, strings.clone("Futhark: failed to fork containment worker")
+	worker_path, werr := discover_worker()
+	if werr != "" {
+		return nil, werr
 	}
-	if pid == 0 {
-		posix.close(fds[0])
-		ctx := create_context()
-		res := run_kernel(ctx.handle, job)
-		ok := len(res) == expected_len && write_all_fd(fds[1], raw_data(res), expected_len * size_of(f32))
-		delete(res)
-		destroy_context(&ctx)
-		posix.close(fds[1])
-		posix._exit(0 if ok else 1)
+	defer delete(worker_path)
+
+	req_fds: [2]posix.FD
+	if posix.pipe(&req_fds) != .OK {
+		return nil, strings.clone("Futhark: failed to create worker request pipe")
 	}
-	posix.close(fds[1])
-	out := make([]f32, expected_len)
-	got_bytes := read_all_fd(fds[0], raw_data(out), expected_len * size_of(f32))
-	posix.close(fds[0])
-	status: c.int = 0
-	_ = posix.waitpid(pid, &status, {})
-	if !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 || got_bytes != expected_len * size_of(f32) {
-		delete(out)
-		if posix.WIFSIGNALED(status) {
-			return nil, fmt.aprintf("Futhark: isolated worker aborted with signal %d", posix.WTERMSIG(status))
+	resp_fds: [2]posix.FD
+	if posix.pipe(&resp_fds) != .OK {
+		_ = posix.close(req_fds[0])
+		_ = posix.close(req_fds[1])
+		return nil, strings.clone("Futhark: failed to create worker response pipe")
+	}
+	pid: posix.pid_t = 0
+	if serr := spawn_worker(worker_path, req_fds, resp_fds, &pid); serr != "" {
+		_ = posix.close(req_fds[0])
+		_ = posix.close(req_fds[1])
+		_ = posix.close(resp_fds[0])
+		_ = posix.close(resp_fds[1])
+		return nil, serr
+	}
+	_ = posix.close(req_fds[0])
+	_ = posix.close(resp_fds[1])
+	req_w := req_fds[1]
+	resp_r := resp_fds[0]
+	start := time.tick_now()
+	deadline := time.Duration(timeout_ms) * time.Millisecond
+
+	if nerr := set_nonblocking(req_w); nerr != "" {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, nerr)
+	}
+	if nerr := set_nonblocking(resp_r); nerr != "" {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, nerr)
+	}
+
+	dim_a, dim_b, dim_c := job_dims(job)
+	in_count, out_count, counts_ok := worker_job_counts(job.kind, dim_a, dim_b, dim_c)
+	if !counts_ok || out_count != i64(expected_len) {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, strings.clone("Futhark: isolated worker job counts are invalid"))
+	}
+	header: [REQUEST_HEADER_SIZE]u8
+	put_u32_le(header[:], 0, WORKER_PROTOCOL_MAGIC)
+	put_u32_le(header[:], 4, WORKER_PROTOCOL_VERSION)
+	put_u32_le(header[:], 8, kernel_kind_id(job.kind))
+	put_u32_le(header[:], 12, 0)
+	put_i64_le(header[:], 16, dim_a)
+	put_i64_le(header[:], 24, dim_b)
+	put_i64_le(header[:], 32, dim_c)
+	put_f32_le(header[:], 40, job.alpha)
+	put_u32_le(header[:], 44, 0)
+	put_i64_le(header[:], 48, in_count)
+	put_i64_le(header[:], 56, out_count)
+
+	if to, ierr := write_bounded(req_w, &header[0], REQUEST_HEADER_SIZE, start, deadline); to || ierr != "" {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, ierr)
+	}
+	if len(job.a) > 0 {
+		if to, ierr := write_bounded(req_w, raw_data(job.a), len(job.a) * size_of(f32), start, deadline); to || ierr != "" {
+			return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, ierr)
 		}
-		return nil, fmt.aprintf("Futhark: isolated worker failed (exit %d)", posix.WEXITSTATUS(status))
+	}
+	if job.kind != .Row_Sum && len(job.b) > 0 {
+		if to, ierr := write_bounded(req_w, raw_data(job.b), len(job.b) * size_of(f32), start, deadline); to || ierr != "" {
+			return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, ierr)
+		}
+	}
+	close_if_open(&req_w)
+
+	resp_header: [RESPONSE_HEADER_SIZE]u8
+	nh, to, rerr := read_exact_bounded(resp_r, &resp_header[0], RESPONSE_HEADER_SIZE, start, deadline)
+	if to || rerr != "" || nh != RESPONSE_HEADER_SIZE {
+		base := rerr
+		if base == "" {
+			base = strings.clone("Futhark: isolated worker closed response pipe before header")
+		}
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, base)
+	}
+	magic := get_u32_le(resp_header[:], 0)
+	version := get_u32_le(resp_header[:], 4)
+	status := get_u32_le(resp_header[:], 8)
+	msg_len := get_u32_le(resp_header[:], 12)
+	result_bytes := get_i64_le(resp_header[:], 16)
+	if magic != WORKER_PROTOCOL_MAGIC || version != WORKER_PROTOCOL_VERSION {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, strings.clone("Futhark: isolated worker sent an invalid response header"))
+	}
+	if status != 0 {
+		if msg_len > MAX_WORKER_MESSAGE || result_bytes != 0 {
+			return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, strings.clone("Futhark: isolated worker sent an invalid error response"))
+		}
+		msg := ""
+		if msg_len > 0 {
+			msg_buf := make([]u8, int(msg_len))
+			nm, mto, merr := read_exact_bounded(resp_r, raw_data(msg_buf), int(msg_len), start, deadline)
+			if mto || merr != "" || nm != int(msg_len) {
+				delete(msg_buf)
+				base := merr
+				if base == "" {
+					base = strings.clone("Futhark: isolated worker error message was truncated")
+				}
+				return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, base)
+			}
+			msg = strings.clone(string(msg_buf[:]))
+			delete(msg_buf)
+		}
+		_, wto, werr := wait_worker_bounded(pid, start, deadline, timeout_ms)
+		close_if_open(&req_w)
+		close_if_open(&resp_r)
+		if wto {
+			delete(msg)
+			if werr != "" { return nil, werr }
+			return nil, fmt.aprintf("Futhark: isolated worker timed out after %d ms", timeout_ms)
+		}
+		if werr != "" { delete(msg); return nil, werr }
+		if msg != "" {
+			result := fmt.aprintf("Futhark: isolated worker: %s", msg)
+			delete(msg)
+			return nil, result
+		}
+		return nil, strings.clone("Futhark: isolated worker reported an unspecified error")
+	}
+	expected_bytes := i64(expected_len) * size_of(f32)
+	if result_bytes != expected_bytes {
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, strings.clone("Futhark: isolated worker returned an unexpected byte count"))
+	}
+	out := make([]f32, expected_len)
+	nr, rto, ierr := read_exact_bounded(resp_r, raw_data(out), int(expected_bytes), start, deadline)
+	if rto || ierr != "" || i64(nr) != expected_bytes {
+		delete(out)
+		base := ierr
+		if base == "" {
+			base = strings.clone("Futhark: isolated worker response was truncated")
+		}
+		return nil, cleanup_worker_after_error(pid, &req_w, &resp_r, start, deadline, timeout_ms, base)
+	}
+	close_if_open(&req_w)
+	close_if_open(&resp_r)
+	wait_status, wait_to, wait_err := wait_worker_bounded(pid, start, deadline, timeout_ms)
+	if wait_to || wait_err != "" || !posix.WIFEXITED(wait_status) || posix.WEXITSTATUS(wait_status) != 0 {
+		delete(out)
+		if wait_to {
+			if wait_err != "" { return nil, wait_err }
+			return nil, fmt.aprintf("Futhark: isolated worker timed out after %d ms", timeout_ms)
+		}
+		if wait_err != "" { return nil, wait_err }
+		if posix.WIFSIGNALED(wait_status) {
+			return nil, fmt.aprintf("Futhark: isolated worker aborted with signal %d", posix.WTERMSIG(wait_status))
+		}
+		return nil, fmt.aprintf("Futhark: isolated worker failed (exit %d)", posix.WEXITSTATUS(wait_status))
 	}
 	return out, ""
+}
+
+// Worker executable entrypoint -------------------------------------------------
+
+@(private = "file")
+blocking_read_exact :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> bool {
+	p := cast([^]u8)buf
+	total := 0
+	for total < nbytes {
+		n := posix.read(fd, &p[total], uint(nbytes - total))
+		if n < 0 {
+			if posix.get_errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		total += int(n)
+	}
+	return true
+}
+
+@(private = "file")
+blocking_write_all :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> bool {
+	p := cast([^]u8)buf
+	total := 0
+	for total < nbytes {
+		n := posix.write(fd, &p[total], uint(nbytes - total))
+		if n < 0 {
+			if posix.get_errno() == .EINTR {
+				continue
+			}
+			return false
+		}
+		if n == 0 {
+			return false
+		}
+		total += int(n)
+	}
+	return true
+}
+
+worker_main :: proc() {
+	hdr: [REQUEST_HEADER_SIZE]u8
+	if !blocking_read_exact(posix.FD(0), &hdr[0], REQUEST_HEADER_SIZE) {
+		os.exit(3)
+	}
+	magic := get_u32_le(hdr[:], 0)
+	version := get_u32_le(hdr[:], 4)
+	kind_id := get_u32_le(hdr[:], 8)
+	dim_a := get_i64_le(hdr[:], 16)
+	dim_b := get_i64_le(hdr[:], 24)
+	dim_c := get_i64_le(hdr[:], 32)
+	alpha := get_f32_le(hdr[:], 40)
+	in_count := get_i64_le(hdr[:], 48)
+	out_count := get_i64_le(hdr[:], 56)
+	kind, kind_ok := kernel_kind_from_id(kind_id)
+	if magic != WORKER_PROTOCOL_MAGIC || version != WORKER_PROTOCOL_VERSION || !kind_ok {
+		os.exit(3)
+	}
+	expected_in, expected_out, counts_ok := worker_job_counts(kind, dim_a, dim_b, dim_c)
+	if !counts_ok || expected_in != in_count || expected_out != out_count || out_count > i64(max(int) / size_of(f32)) {
+		os.exit(3)
+	}
+
+	job := Kernel_Job{kind = kind, alpha = alpha}
+	switch kind {
+	case .Vector_Add, .Saxpy:
+		n := int(dim_a)
+		job.a = make([]f32, n)
+		job.b = make([]f32, n)
+		if n > 0 {
+			if !blocking_read_exact(posix.FD(0), raw_data(job.a), n * size_of(f32)) {
+				os.exit(3)
+			}
+			if !blocking_read_exact(posix.FD(0), raw_data(job.b), n * size_of(f32)) {
+				os.exit(3)
+			}
+		}
+	case .Row_Sum:
+		job.m = dim_a
+		job.n = dim_b
+		n := int(dim_a * dim_b)
+		job.a = make([]f32, n)
+		if n > 0 && !blocking_read_exact(posix.FD(0), raw_data(job.a), n * size_of(f32)) {
+			os.exit(3)
+		}
+	case .Matmul:
+		job.m = dim_a
+		job.k = dim_b
+		job.n = dim_c
+		a_n := int(dim_a * dim_b)
+		b_n := int(dim_b * dim_c)
+		job.a = make([]f32, a_n)
+		job.b = make([]f32, b_n)
+		if a_n > 0 && !blocking_read_exact(posix.FD(0), raw_data(job.a), a_n * size_of(f32)) {
+			os.exit(3)
+		}
+		if b_n > 0 && !blocking_read_exact(posix.FD(0), raw_data(job.b), b_n * size_of(f32)) {
+			os.exit(3)
+		}
+	}
+	if verr := validate_job(job); verr != "" {
+		delete(verr)
+		os.exit(3)
+	}
+	ctx := create_context()
+	res := run_kernel(ctx.handle, job)
+	destroy_context(&ctx)
+	if i64(len(res)) != expected_out {
+		os.exit(4)
+	}
+	resp: [RESPONSE_HEADER_SIZE]u8
+	put_u32_le(resp[:], 0, WORKER_PROTOCOL_MAGIC)
+	put_u32_le(resp[:], 4, WORKER_PROTOCOL_VERSION)
+	put_u32_le(resp[:], 8, 0)
+	put_u32_le(resp[:], 12, 0)
+	put_i64_le(resp[:], 16, i64(len(res)) * size_of(f32))
+	put_i64_le(resp[:], 24, 0)
+	ok := blocking_write_all(posix.FD(1), &resp[0], RESPONSE_HEADER_SIZE)
+	if ok && len(res) > 0 {
+		ok = blocking_write_all(posix.FD(1), raw_data(res), len(res) * size_of(f32))
+	}
+	delete(res)
+	delete(job.a)
+	delete(job.b)
+	if !ok {
+		os.exit(5)
+	}
 }
 
 // Slice kernels ---------------------------------------------------------------

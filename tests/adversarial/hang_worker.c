@@ -4,12 +4,12 @@
  * OT_FUTHARK_WORKER_PROCESS=1.
  */
 #define _GNU_SOURCE
-#include <dlfcn.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <unistd.h>
 
-static void *(*real_malloc)(size_t) = NULL;
+extern void *__libc_malloc(size_t size);
+
 static pid_t root_pid = 0;
 static int in_hook = 0;
 
@@ -19,10 +19,7 @@ static void hang_init(void) {
 }
 
 void *malloc(size_t size) {
-    if (!real_malloc) {
-        real_malloc = (void *(*)(size_t))dlsym(RTLD_NEXT, "malloc");
-    }
-    if (!in_hook && getenv("OT_HANG_WORKER") != NULL &&
+    if (!in_hook && root_pid != 0 && getenv("OT_HANG_WORKER") != NULL &&
         (getpid() != root_pid || getenv("OT_FUTHARK_WORKER_PROCESS") != NULL) &&
         size >= 64) {
         in_hook = 1;
@@ -30,5 +27,5 @@ void *malloc(size_t size) {
             pause();
         }
     }
-    return real_malloc(size);
+    return __libc_malloc(size);
 }

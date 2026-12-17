@@ -460,6 +460,33 @@ int32_t ot_tensor_is_contiguous(const ot_tensor *t) {
   OT_END(-1)
 }
 
+bool ot_tensor_inspect_metadata(const ot_tensor *t, ot_tensor_metadata *out) {
+  OT_BEGIN
+  if (out == nullptr) {
+    throw std::invalid_argument("metadata output pointer is null");
+  }
+  const auto &value = value_of(t);
+  const int64_t rank = value.dim();
+  if (rank < 0 || rank > 64) {
+    throw std::out_of_range("tensor rank exceeds metadata limit of 64");
+  }
+  std::memset(out, 0, sizeof(*out));
+  out->rank = rank;
+  for (int64_t i = 0; i < rank; ++i) {
+    out->shape[i] = value.size(i);
+    out->strides[i] = value.stride(i);
+  }
+  out->storage_offset = value.storage_offset();
+  out->numel = value.numel();
+  out->dtype = dtype_id(value.scalar_type());
+  out->device_kind = device_kind_id(value.device().type());
+  out->device_index = value.device().has_index()
+                          ? static_cast<int64_t>(value.device().index())
+                          : 0;
+  return true;
+  OT_END(false)
+}
+
 bool ot_tensor_item_f64(const ot_tensor *t, double *out) {
   OT_BEGIN
   if (out == nullptr) {
@@ -572,7 +599,8 @@ void ot_tensor_free(ot_tensor *t) {
 
 ot_tensor *ot_tensor_clone(const ot_tensor *t) {
   OT_BEGIN
-  return wrap(value_of(t).clone());
+  // Odin-owned clone semantics: compact contiguous storage at offset zero.
+  return wrap(value_of(t).contiguous().clone());
   OT_END(nullptr)
 }
 
@@ -607,7 +635,8 @@ ot_tensor *ot_tensor_contiguous(const ot_tensor *t) {
 
 ot_tensor *ot_tensor_to_dtype(const ot_tensor *t, int32_t dtype) {
   OT_BEGIN
-  return wrap(value_of(t).to(parse_dtype(dtype)));
+  // Odin-owned dtype conversion semantics: compact contiguous offset-zero output.
+  return wrap(value_of(t).contiguous().clone().to(parse_dtype(dtype)));
   OT_END(nullptr)
 }
 

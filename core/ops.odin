@@ -663,14 +663,15 @@ prim_contiguous :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
 	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
 	out_strides := compute_c_strides(a.shape)
 	defer delete(out_strides)
+	out_offset: i64 = a.offset if is_contiguous_layout(a.shape, a.strides) else 0
 	req := Exec_Request{
 		op = .Contiguous, backend = a.backend, inputs = [2]Tensor_Id{a_id, {}},
-		out_shape = a.shape, out_strides = out_strides, out_offset = 0,
+		out_shape = a.shape, out_strides = out_strides, out_offset = out_offset,
 		out_dtype = a.dtype, out_device = a.device,
 	}
 	tid, err := provider_execute(&req)
 	if err != "" { return Tensor_Id{}, err }
-	if verr := validate_result_contract(tid, a.backend, a.shape, out_strides, 0, a.dtype, a.device); verr != "" {
+	if verr := validate_result_contract(tid, a.backend, a.shape, out_strides, out_offset, a.dtype, a.device); verr != "" {
 		r := tid; release_tensor(&r); return Tensor_Id{}, verr
 	}
 	return tid, ""

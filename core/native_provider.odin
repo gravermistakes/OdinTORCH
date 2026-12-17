@@ -7,31 +7,59 @@ import "core:math"
 import "core:slice"
 import "core:strings"
 
-Provider_Capabilities :: struct {
-	name:           string,
-	kind:           Backend_Kind,
-	supports_f32:   bool,
-	supports_f64:   bool,
-	supports_i64:   bool,
-	supports_i32:   bool,
-	supports_grad:  bool,
-	supports_isolated_failure: bool,
-	supports_compute: bool,
-}
-
-native_capabilities :: proc "contextless" () -> Provider_Capabilities {
-	return Provider_Capabilities{
-		name          = "Odin Native CPU",
-		kind          = .Native_CPU,
-		supports_f32  = true,
-		supports_f64  = true,
-		supports_i64  = true,
-		supports_i32  = true,
-		supports_grad = true,
-		supports_isolated_failure = false,
-		supports_compute = true,
+native_storage_capabilities :: proc "contextless" () -> Storage_Capabilities {
+	return Storage_Capabilities{
+		name = "Odin Native CPU",
+		backend = .Native_CPU,
+		supports_f32 = true,
+		supports_f64 = true,
+		supports_i64 = true,
+		supports_i32 = true,
+		supports_copy_bytes = true,
+		supports_mutate_zero = true,
 	}
 }
+
+native_kernel_capabilities :: proc "contextless" () -> Kernel_Capabilities {
+	return Kernel_Capabilities{
+		name = "Odin Native CPU",
+		provider_id = "native_cpu",
+		supports_f32 = true,
+		supports_f64 = true,
+		supports_i64 = true,
+		supports_i32 = true,
+		supports_elementwise = true,
+		supports_scalar = true,
+		supports_matmul = true,
+		supports_reductions = true,
+		supports_grad = true,
+		failure_isolation = false,
+	}
+}
+
+@(private = "file")
+is_integer_dtype :: proc(dt: DType) -> bool {
+	return dt == .I64 || dt == .I32
+}
+
+@(private = "file")
+read_integer_elem :: proc(s: ^Storage_Entry, idx: i64) -> i64 {
+	if s.dtype == .I32 {
+		p := cast([^]i32)raw_data(s.raw_bytes)
+		return i64(p[idx])
+	}
+	p := cast([^]i64)raw_data(s.raw_bytes)
+	return p[idx]
+}
+
+@(private = "file")
+wrap_add64 :: proc(a, b: i64) -> i64 { return i64(u64(a) + u64(b)) }
+@(private = "file")
+wrap_sub64 :: proc(a, b: i64) -> i64 { return i64(u64(a) - u64(b)) }
+@(private = "file")
+wrap_mul64 :: proc(a, b: i64) -> i64 { return i64(u64(a) * u64(b)) }
+@(private = "file")
+wrap_neg64 :: proc(a: i64) -> i64 { return i64(u64(0) - u64(a)) }
 
 // Low-level typed element accessors over Storage_Entry.raw_bytes --------------
 
@@ -595,7 +623,11 @@ native_index_select :: proc(tid: Tensor_Id, dim: i64, index_tid: Tensor_Id) -> (
 		for k in 0 ..< len(coords) {
 			pos += coords[k] * entry.strides[k]
 		}
-		write_elem_f64(out_s, i, read_elem_f64(in_s, pos))
+		if is_integer_dtype(entry.dtype) {
+			write_elem_i64(out_s, i, read_integer_elem(in_s, pos))
+		} else {
+			write_elem_f64(out_s, i, read_elem_f64(in_s, pos))
+		}
 	}
 	return out_id, ""
 }
@@ -634,16 +666,29 @@ native_binary :: proc(a_id, b_id: Tensor_Id, op: Binary_Op) -> (Tensor_Id, strin
 		unflatten_coords(i, out_shape, coords)
 		ia := broadcast_storage_idx(coords, a.shape, a.strides, a.offset)
 		ib := broadcast_storage_idx(coords, b.shape, b.strides, b.offset)
-		va := read_elem_f64(sa, ia)
-		vb := read_elem_f64(sb, ib)
-		res: f64
-		switch op {
-		case .Add: res = va + vb
-		case .Sub: res = va - vb
-		case .Mul: res = va * vb
-		case .Div: res = va / vb
+		if is_integer_dtype(out_dt) {
+			va := read_integer_elem(sa, ia)
+			vb := read_integer_elem(sb, ib)
+			res: i64
+			switch op {
+			case .Add: res = wrap_add64(va, vb)
+			case .Sub: res = wrap_sub64(va, vb)
+			case .Mul: res = wrap_mul64(va, vb)
+			case .Div: res = 0
+			}
+			write_elem_i64(out_s, i, res)
+		} else {
+			va := read_elem_f64(sa, ia)
+			vb := read_elem_f64(sb, ib)
+			res: f64
+			switch op {
+			case .Add: res = va + vb
+			case .Sub: res = va - vb
+			case .Mul: res = va * vb
+			case .Div: res = va / vb
+			}
+			write_elem_f64(out_s, i, res)
 		}
-		write_elem_f64(out_s, i, res)
 	}
 	return out_id, ""
 }
@@ -693,6 +738,17 @@ native_unary :: proc(a_id: Tensor_Id, op: Unary_Op) -> (Tensor_Id, string) {
 	n, _ := checked_numel(a.shape)
 	for i in 0 ..< n {
 		ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
+		if is_integer_dtype(a.dtype) && (op == .Neg || op == .Abs) {
+			va := read_integer_elem(sa, ia)
+			res: i64
+			if op == .Neg {
+				res = wrap_neg64(va)
+			} else {
+				res = wrap_neg64(va) if va < 0 else va
+			}
+			write_elem_i64(out_s, i, res)
+			continue
+		}
 		va := read_elem_f64(sa, ia)
 		res: f64
 		switch op {
@@ -730,15 +786,29 @@ native_matmul :: proc(a_id, b_id: Tensor_Id) -> (Tensor_Id, string) {
 	out_s, _ := get_storage(out_e.storage)
 	sa, _ := get_storage(a.storage)
 	sb, _ := get_storage(b.storage)
-	for i in 0 ..< m {
-		for j in 0 ..< n {
-			acc: f64 = 0.0
-			for p in 0 ..< k {
-				va := read_elem_f64(sa, a.offset + i * a.strides[0] + p * a.strides[1])
-				vb := read_elem_f64(sb, b.offset + p * b.strides[0] + j * b.strides[1])
-				acc += va * vb
+	if is_integer_dtype(out_dt) {
+		for i in 0 ..< m {
+			for j in 0 ..< n {
+				acc: i64 = 0
+				for p in 0 ..< k {
+					va := read_integer_elem(sa, a.offset + i * a.strides[0] + p * a.strides[1])
+					vb := read_integer_elem(sb, b.offset + p * b.strides[0] + j * b.strides[1])
+					acc = wrap_add64(acc, wrap_mul64(va, vb))
+				}
+				write_elem_i64(out_s, i * n + j, acc)
 			}
-			write_elem_f64(out_s, i * n + j, acc)
+		}
+	} else {
+		for i in 0 ..< m {
+			for j in 0 ..< n {
+				acc: f64 = 0.0
+				for p in 0 ..< k {
+					va := read_elem_f64(sa, a.offset + i * a.strides[0] + p * a.strides[1])
+					vb := read_elem_f64(sb, b.offset + p * b.strides[0] + j * b.strides[1])
+					acc += va * vb
+				}
+				write_elem_f64(out_s, i * n + j, acc)
+			}
 		}
 	}
 	return out_id, ""
@@ -755,12 +825,21 @@ native_sum_all :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
 	out_s, _ := get_storage(out_e.storage)
 	sa, _ := get_storage(a.storage)
 	n, _ := checked_numel(a.shape)
-	acc: f64 = 0.0
-	for i in 0 ..< n {
-		ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
-		acc += read_elem_f64(sa, ia)
+	if is_integer_dtype(out_dt) {
+		acc: i64 = 0
+		for i in 0 ..< n {
+			ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
+			acc = wrap_add64(acc, read_integer_elem(sa, ia))
+		}
+		write_elem_i64(out_s, 0, acc)
+	} else {
+		acc: f64 = 0.0
+		for i in 0 ..< n {
+			ia := logical_to_storage_idx(i, a.shape, a.strides, a.offset)
+			acc += read_elem_f64(sa, ia)
+		}
+		write_elem_f64(out_s, 0, acc)
 	}
-	write_elem_f64(out_s, 0, acc)
 	return out_id, ""
 }
 
@@ -787,12 +866,21 @@ native_min_all :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
 	out_e, _ := get_tensor(out_id)
 	out_s, _ := get_storage(out_e.storage)
 	sa, _ := get_storage(a.storage)
-	best := read_elem_f64(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
-	for i in 1 ..< n {
-		v := read_elem_f64(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
-		if v < best { best = v }
+	if is_integer_dtype(a.dtype) {
+		best := read_integer_elem(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
+		for i in 1 ..< n {
+			v := read_integer_elem(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
+			if v < best { best = v }
+		}
+		write_elem_i64(out_s, 0, best)
+	} else {
+		best := read_elem_f64(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
+		for i in 1 ..< n {
+			v := read_elem_f64(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
+			if v < best { best = v }
+		}
+		write_elem_f64(out_s, 0, best)
 	}
-	write_elem_f64(out_s, 0, best)
 	return out_id, ""
 }
 
@@ -806,12 +894,21 @@ native_max_all :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
 	out_e, _ := get_tensor(out_id)
 	out_s, _ := get_storage(out_e.storage)
 	sa, _ := get_storage(a.storage)
-	best := read_elem_f64(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
-	for i in 1 ..< n {
-		v := read_elem_f64(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
-		if v > best { best = v }
+	if is_integer_dtype(a.dtype) {
+		best := read_integer_elem(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
+		for i in 1 ..< n {
+			v := read_integer_elem(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
+			if v > best { best = v }
+		}
+		write_elem_i64(out_s, 0, best)
+	} else {
+		best := read_elem_f64(sa, logical_to_storage_idx(0, a.shape, a.strides, a.offset))
+		for i in 1 ..< n {
+			v := read_elem_f64(sa, logical_to_storage_idx(i, a.shape, a.strides, a.offset))
+			if v > best { best = v }
+		}
+		write_elem_f64(out_s, 0, best)
 	}
-	write_elem_f64(out_s, 0, best)
 	return out_id, ""
 }
 
@@ -862,7 +959,13 @@ native_sum_dim :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, 
 		for k in 0 ..< len(out_coords) {
 			oi += out_coords[k] * out_e.strides[k]
 		}
-		write_elem_f64(out_s, oi, read_elem_f64(out_s, oi) + read_elem_f64(sa, ia))
+		if is_integer_dtype(a.dtype) {
+			cur := read_integer_elem(out_s, oi)
+			val := read_integer_elem(sa, ia)
+			write_elem_i64(out_s, oi, wrap_add64(cur, val))
+		} else {
+			write_elem_f64(out_s, oi, read_elem_f64(out_s, oi) + read_elem_f64(sa, ia))
+		}
 	}
 	return out_id, ""
 }
@@ -927,15 +1030,29 @@ native_argmax :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, s
 		in_coords[d] = 0
 		pos0 := a.offset
 		for k in 0 ..< len(in_coords) { pos0 += in_coords[k] * a.strides[k] }
-		best_val := read_elem_f64(sa, pos0)
-		for idx in 1 ..< a.shape[d] {
-			in_coords[d] = idx
-			pos := a.offset
-			for k in 0 ..< len(in_coords) { pos += in_coords[k] * a.strides[k] }
-			v := read_elem_f64(sa, pos)
-			if v > best_val {
-				best_val = v
-				best_idx = idx
+		if is_integer_dtype(a.dtype) {
+			best_val := read_integer_elem(sa, pos0)
+			for idx in 1 ..< a.shape[d] {
+				in_coords[d] = idx
+				pos := a.offset
+				for k in 0 ..< len(in_coords) { pos += in_coords[k] * a.strides[k] }
+				v := read_integer_elem(sa, pos)
+				if v > best_val {
+					best_val = v
+					best_idx = idx
+				}
+			}
+		} else {
+			best_val := read_elem_f64(sa, pos0)
+			for idx in 1 ..< a.shape[d] {
+				in_coords[d] = idx
+				pos := a.offset
+				for k in 0 ..< len(in_coords) { pos += in_coords[k] * a.strides[k] }
+				v := read_elem_f64(sa, pos)
+				if v > best_val {
+					best_val = v
+					best_idx = idx
+				}
 			}
 		}
 		write_elem_i64(out_s, oi, best_idx)
@@ -947,6 +1064,16 @@ native_argmax :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, s
 // Provider execution contract -------------------------------------------------
 
 native_contiguous :: proc(tid: Tensor_Id) -> (Tensor_Id, string) {
+	entry, ok := get_tensor(tid)
+	if !ok {
+		return Tensor_Id{}, strings.clone("OdinTORCH: stale or destroyed Tensor")
+	}
+	if is_contiguous_layout(entry.shape, entry.strides) {
+		if !retain_storage(entry.storage) {
+			return Tensor_Id{}, strings.clone("OdinTORCH: stale storage")
+		}
+		return register_tensor(entry.storage, entry.shape, entry.strides, entry.dtype, entry.device, .Native_CPU, false, false, entry.offset), ""
+	}
 	return native_clone(tid)
 }
 
@@ -1086,13 +1213,65 @@ native_execute :: proc(req: ^Exec_Request) -> (Tensor_Id, string) {
 	return Tensor_Id{}, strings.clone("OdinTORCH: unsupported native execution request")
 }
 
+native_inspect_output :: proc(tid: Tensor_Id) -> (Actual_Output_Metadata, string) {
+	m := Actual_Output_Metadata{}
+	e, ok := get_tensor(tid)
+	if !ok {
+		return m, strings.clone("OdinTORCH: native provider cannot inspect stale tensor")
+	}
+	s, sok := get_storage(e.storage)
+	if !sok {
+		return m, strings.clone("OdinTORCH: native provider cannot inspect stale storage")
+	}
+	if len(e.shape) > 64 || len(e.shape) != len(e.strides) {
+		return m, strings.clone("OdinTORCH: native provider output metadata is malformed")
+	}
+	m.backend = e.backend
+	m.dtype = e.dtype
+	m.device = e.device
+	m.rank = len(e.shape)
+	m.offset = e.offset
+	n, _ := checked_numel(e.shape)
+	m.numel = n
+	for i in 0 ..< m.rank {
+		m.shape[i] = e.shape[i]
+		m.strides[i] = e.strides[i]
+	}
+	if s.dtype != e.dtype || s.device != e.device {
+		return m, strings.clone("OdinTORCH: actual provider output storage dtype/device mismatch")
+	}
+	expected_bytes := int(s.numel) * dtype_size(s.dtype)
+	if len(s.raw_bytes) != expected_bytes {
+		return m, strings.clone("OdinTORCH: actual provider output storage byte count mismatch")
+	}
+	if n > 0 {
+		min_index := e.offset
+		max_index := e.offset
+		for i in 0 ..< m.rank {
+			if e.shape[i] > 0 {
+				span := (e.shape[i] - 1) * e.strides[i]
+				if span < 0 {
+					return m, strings.clone("OdinTORCH: actual provider output has unsupported negative view span")
+				}
+				max_index += span
+			}
+		}
+		if min_index < 0 || max_index >= s.numel {
+			return m, strings.clone("OdinTORCH: actual provider output view exceeds native storage")
+		}
+	}
+	return m, ""
+}
+
 native_provider_ops :: proc "contextless" () -> Provider_Ops {
 	return Provider_Ops{
 		backend = .Native_CPU,
-		capabilities = native_capabilities,
+		storage_capabilities = native_storage_capabilities,
+		kernel_capabilities = native_kernel_capabilities,
 		execute = native_execute,
 		copy_bytes = native_copy_bytes,
 		mutate_zero = native_mutate_zero,
+		inspect_output = native_inspect_output,
 	}
 }
 

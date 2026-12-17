@@ -76,9 +76,40 @@ Tensor_Entry :: struct {
 	grad_node:     ^Grad_Node,
 }
 
+REGISTRY_DEFAULT_CHUNK_SIZE :: 256
+REGISTRY_MAX_CHUNK_SIZE :: 65536
+
+Tensor_Chunk :: struct {
+	entries: []Tensor_Entry,
+}
+
+Storage_Chunk :: struct {
+	entries: []Storage_Entry,
+}
+
 Registry :: struct {
-	storages: [dynamic]Storage_Entry,
-	tensors:  [dynamic]Tensor_Entry,
+	tensor_chunks:       [dynamic]^Tensor_Chunk,
+	storage_chunks:      [dynamic]^Storage_Chunk,
+	tensor_free:         [dynamic]u32,
+	storage_free:        [dynamic]u32,
+	tensor_count:        int,
+	storage_count:       int,
+	tensor_chunk_size:   int,
+	storage_chunk_size:  int,
+	configured:          bool,
+}
+
+Registry_Memory_Stats :: struct {
+	tensor_chunks:       int,
+	storage_chunks:      int,
+	tensor_capacity:     int,
+	storage_capacity:    int,
+	tensor_used:         int,
+	storage_used:        int,
+	tensor_alloc_bytes:  int,
+	storage_alloc_bytes: int,
+	tensor_live:         int,
+	storage_live:        int,
 }
 
 @(private = "file")
@@ -293,6 +324,85 @@ reduction_shape :: proc(shape: []i64, axis: i64, keepdim: bool) -> []i64 {
 }
 
 // Generation-checked storage & tensor registry (CI06) -----------------------
+//
+// Entries live in fixed-size heap-allocated chunks. Growing the registry adds
+// chunks and never reallocates existing entry memory, so pointers returned by
+// get_tensor/get_storage stay valid until their own slot is released.
+
+@(private = "file")
+registry_chunk_size :: proc(registry_size: ^int) -> int {
+	if registry_size^ <= 0 {
+		registry_size^ = REGISTRY_DEFAULT_CHUNK_SIZE
+	}
+	return registry_size^
+}
+
+@(private = "file")
+tensor_entry_at :: proc(index: u32) -> ^Tensor_Entry {
+	chunk_size := registry_chunk_size(&g_registry.tensor_chunk_size)
+	chunk := int(index) / chunk_size
+	offset := int(index) % chunk_size
+	return &g_registry.tensor_chunks[chunk].entries[offset]
+}
+
+@(private = "file")
+storage_entry_at :: proc(index: u32) -> ^Storage_Entry {
+	chunk_size := registry_chunk_size(&g_registry.storage_chunk_size)
+	chunk := int(index) / chunk_size
+	offset := int(index) % chunk_size
+	return &g_registry.storage_chunks[chunk].entries[offset]
+}
+
+@(private = "file")
+allocate_tensor_slot :: proc() -> u32 {
+	chunk_size := registry_chunk_size(&g_registry.tensor_chunk_size)
+	if len(g_registry.tensor_free) > 0 {
+		return pop(&g_registry.tensor_free)
+	}
+	idx := u32(g_registry.tensor_count)
+	needed_chunks := int(idx) / chunk_size + 1
+	for len(g_registry.tensor_chunks) < needed_chunks {
+		chunk := new(Tensor_Chunk)
+		chunk.entries = make([]Tensor_Entry, chunk_size)
+		append(&g_registry.tensor_chunks, chunk)
+	}
+	g_registry.tensor_count += 1
+	return idx
+}
+
+@(private = "file")
+allocate_storage_slot :: proc() -> u32 {
+	chunk_size := registry_chunk_size(&g_registry.storage_chunk_size)
+	if len(g_registry.storage_free) > 0 {
+		return pop(&g_registry.storage_free)
+	}
+	idx := u32(g_registry.storage_count)
+	needed_chunks := int(idx) / chunk_size + 1
+	for len(g_registry.storage_chunks) < needed_chunks {
+		chunk := new(Storage_Chunk)
+		chunk.entries = make([]Storage_Entry, chunk_size)
+		append(&g_registry.storage_chunks, chunk)
+	}
+	g_registry.storage_count += 1
+	return idx
+}
+
+registry_configure_initial_capacities :: proc(tensor_capacity, storage_capacity: int) -> bool {
+	if tensor_capacity <= 0 || storage_capacity <= 0 {
+		return false
+	}
+	if tensor_capacity > REGISTRY_MAX_CHUNK_SIZE || storage_capacity > REGISTRY_MAX_CHUNK_SIZE {
+		return false
+	}
+	if g_registry.configured || len(g_registry.tensor_chunks) != 0 || len(g_registry.storage_chunks) != 0 ||
+	   g_registry.tensor_count != 0 || g_registry.storage_count != 0 {
+		return false
+	}
+	g_registry.tensor_chunk_size = tensor_capacity
+	g_registry.storage_chunk_size = storage_capacity
+	g_registry.configured = true
+	return true
+}
 
 alloc_storage :: proc(
 	backend: Backend_Kind,
@@ -303,49 +413,27 @@ alloc_storage :: proc(
 	native_handle: rawptr = nil,
 	release_native: proc(h: rawptr) = nil,
 ) -> Storage_Id {
-	if cap(g_registry.storages) == 0 {
-		reserve(&g_registry.storages, 65536)
+	idx := allocate_storage_slot()
+	entry := storage_entry_at(idx)
+	entry.generation += 1
+	if entry.generation == 0 {
+		entry.generation = 1
 	}
-	for &entry, i in g_registry.storages {
-		if !entry.alive {
-			entry.generation += 1
-			if entry.generation == 0 {
-				entry.generation = 1
-			}
-			entry.alive = true
-			entry.ref_count = 1
-			entry.backend = backend
-			entry.dtype = dtype
-			entry.device = device
-			entry.numel = numel
-			entry.raw_bytes = raw_bytes
-			entry.native_handle = native_handle
-			entry.release_native = release_native
-			return Storage_Id{index = u32(i), generation = entry.generation}
-		}
-	}
-	idx := u32(len(g_registry.storages))
-	append(&g_registry.storages, Storage_Entry{
-		generation     = 1,
-		alive          = true,
-		ref_count      = 1,
-		backend        = backend,
-		dtype          = dtype,
-		device         = device,
-		numel          = numel,
-		raw_bytes      = raw_bytes,
-		native_handle  = native_handle,
-		release_native = release_native,
-	})
-	return Storage_Id{index = idx, generation = 1}
+	entry.alive = true
+	entry.ref_count = 1
+	entry.backend = backend
+	entry.dtype = dtype
+	entry.device = device
+	entry.numel = numel
+	entry.raw_bytes = raw_bytes
+	entry.native_handle = native_handle
+	entry.release_native = release_native
+	return Storage_Id{index = idx, generation = entry.generation}
 }
 
 retain_storage :: proc(sid: Storage_Id) -> bool {
-	if sid.generation == 0 || int(sid.index) >= len(g_registry.storages) {
-		return false
-	}
-	entry := &g_registry.storages[sid.index]
-	if !entry.alive || entry.generation != sid.generation {
+	entry, ok := get_storage(sid)
+	if !ok {
 		return false
 	}
 	entry.ref_count += 1
@@ -353,10 +441,10 @@ retain_storage :: proc(sid: Storage_Id) -> bool {
 }
 
 release_storage :: proc(sid: Storage_Id) {
-	if sid.generation == 0 || int(sid.index) >= len(g_registry.storages) {
+	if sid.generation == 0 || int(sid.index) >= g_registry.storage_count {
 		return
 	}
-	entry := &g_registry.storages[sid.index]
+	entry := storage_entry_at(sid.index)
 	if !entry.alive || entry.generation != sid.generation {
 		return
 	}
@@ -373,14 +461,18 @@ release_storage :: proc(sid: Storage_Id) {
 		entry.raw_bytes = nil
 		entry.alive = false
 		entry.generation += 1
+		if entry.generation == 0 {
+			entry.generation = 1
+		}
+		append(&g_registry.storage_free, sid.index)
 	}
 }
 
 get_storage :: proc(sid: Storage_Id) -> (^Storage_Entry, bool) {
-	if sid.generation == 0 || int(sid.index) >= len(g_registry.storages) {
+	if sid.generation == 0 || int(sid.index) >= g_registry.storage_count {
 		return nil, false
 	}
-	entry := &g_registry.storages[sid.index]
+	entry := storage_entry_at(sid.index)
 	if !entry.alive || entry.generation != sid.generation {
 		return nil, false
 	}
@@ -402,62 +494,35 @@ register_tensor :: proc(
 	copy(shape_copy, shape)
 	strides_copy := make([]i64, len(strides))
 	copy(strides_copy, strides)
-	if cap(g_registry.tensors) == 0 {
-		reserve(&g_registry.tensors, 65536)
-	}
-	if cap(g_registry.storages) == 0 {
-		reserve(&g_registry.storages, 65536)
-	}
 
-	for &entry, i in g_registry.tensors {
-		if !entry.alive {
-			entry.generation += 1
-			if entry.generation == 0 {
-				entry.generation = 1
-			}
-			entry.alive = true
-			entry.ref_count = 1
-			entry.storage = storage
-			entry.offset = offset
-			entry.shape = shape_copy
-			entry.strides = strides_copy
-			entry.dtype = dtype
-			entry.device = device
-			entry.backend = backend
-			entry.requires_grad = requires_grad
-			entry.retains_grad = false
-			entry.is_leaf = is_leaf
-			entry.grad_id = Tensor_Id{}
-			entry.grad_node = nil
-			return Tensor_Id{index = u32(i), generation = entry.generation}
-		}
+	idx := allocate_tensor_slot()
+	entry := tensor_entry_at(idx)
+	entry.generation += 1
+	if entry.generation == 0 {
+		entry.generation = 1
 	}
-	idx := u32(len(g_registry.tensors))
-	append(&g_registry.tensors, Tensor_Entry{
-		generation    = 1,
-		alive         = true,
-		ref_count     = 1,
-		storage       = storage,
-		offset        = offset,
-		shape         = shape_copy,
-		strides       = strides_copy,
-		dtype         = dtype,
-		device        = device,
-		backend       = backend,
-		requires_grad = requires_grad,
-		retains_grad  = false,
-		is_leaf       = is_leaf,
-		grad_id       = Tensor_Id{},
-		grad_node     = nil,
-	})
-	return Tensor_Id{index = idx, generation = 1}
+	entry.alive = true
+	entry.ref_count = 1
+	entry.storage = storage
+	entry.offset = offset
+	entry.shape = shape_copy
+	entry.strides = strides_copy
+	entry.dtype = dtype
+	entry.device = device
+	entry.backend = backend
+	entry.requires_grad = requires_grad
+	entry.retains_grad = false
+	entry.is_leaf = is_leaf
+	entry.grad_id = Tensor_Id{}
+	entry.grad_node = nil
+	return Tensor_Id{index = idx, generation = entry.generation}
 }
 
 get_tensor :: proc(id: Tensor_Id) -> (^Tensor_Entry, bool) {
-	if id.generation == 0 || int(id.index) >= len(g_registry.tensors) {
+	if id.generation == 0 || int(id.index) >= g_registry.tensor_count {
 		return nil, false
 	}
-	entry := &g_registry.tensors[id.index]
+	entry := tensor_entry_at(id.index)
 	if !entry.alive || entry.generation != id.generation {
 		return nil, false
 	}
@@ -478,6 +543,7 @@ release_tensor :: proc(id: ^Tensor_Id) {
 		return
 	}
 	entry, ok := get_tensor(id^)
+	idx := id^.index
 	id^ = Tensor_Id{}
 	if !ok {
 		return
@@ -499,6 +565,10 @@ release_tensor :: proc(id: ^Tensor_Id) {
 		entry.strides = nil
 		entry.alive = false
 		entry.generation += 1
+		if entry.generation == 0 {
+			entry.generation = 1
+		}
+		append(&g_registry.tensor_free, idx)
 	}
 }
 
@@ -520,24 +590,53 @@ is_contiguous_layout :: proc(shape, strides: []i64) -> bool {
 }
 
 registry_live_counts :: proc() -> (tensors: int, storages: int) {
-	for entry in g_registry.tensors {
-		if entry.alive {
-			tensors += 1
+	for chunk in g_registry.tensor_chunks {
+		for entry in chunk.entries {
+			if entry.alive {
+				tensors += 1
+			}
 		}
 	}
-	for entry in g_registry.storages {
-		if entry.alive {
-			storages += 1
+	for chunk in g_registry.storage_chunks {
+		for entry in chunk.entries {
+			if entry.alive {
+				storages += 1
+			}
 		}
 	}
 	return tensors, storages
 }
 
+registry_memory_stats :: proc() -> Registry_Memory_Stats {
+	stats := Registry_Memory_Stats{}
+	tensor_chunk_size := registry_chunk_size(&g_registry.tensor_chunk_size)
+	storage_chunk_size := registry_chunk_size(&g_registry.storage_chunk_size)
+	stats.tensor_chunks = len(g_registry.tensor_chunks)
+	stats.storage_chunks = len(g_registry.storage_chunks)
+	stats.tensor_capacity = stats.tensor_chunks * tensor_chunk_size
+	stats.storage_capacity = stats.storage_chunks * storage_chunk_size
+	stats.tensor_used = g_registry.tensor_count
+	stats.storage_used = g_registry.storage_count
+	stats.tensor_alloc_bytes = stats.tensor_chunks * (size_of(Tensor_Chunk) + size_of(Tensor_Entry) * tensor_chunk_size)
+	stats.storage_alloc_bytes = stats.storage_chunks * (size_of(Storage_Chunk) + size_of(Storage_Entry) * storage_chunk_size)
+	stats.tensor_live, stats.storage_live = registry_live_counts()
+	return stats
+}
+
 registry_shutdown :: proc() {
-	delete(g_registry.tensors)
-	delete(g_registry.storages)
-	g_registry.tensors = nil
-	g_registry.storages = nil
+	for chunk in g_registry.tensor_chunks {
+		delete(chunk.entries)
+		free(chunk)
+	}
+	for chunk in g_registry.storage_chunks {
+		delete(chunk.entries)
+		free(chunk)
+	}
+	delete(g_registry.tensor_chunks)
+	delete(g_registry.storage_chunks)
+	delete(g_registry.tensor_free)
+	delete(g_registry.storage_free)
+	g_registry = Registry{}
 }
 
 @(private = "file")

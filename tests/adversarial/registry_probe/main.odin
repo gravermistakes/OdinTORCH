@@ -28,7 +28,8 @@ main :: proc() {
 	check(core.registry_configure_initial_capacities(3, 2), "configure small initial capacities")
 	check(!core.registry_configure_initial_capacities(4, 4), "configuration locked after use begins")
 
-	first := core.create_zeros(.Native_CPU, []i64{2}, .F64)
+	first, ferr := core.create_zeros(.Native_CPU, []i64{2}, .F64)
+	if ferr != "" { check(false, "first tensor created") }
 	check(first.generation != 0, "first tensor created")
 	first_entry, ok := core.get_tensor(first)
 	check(ok, "first tensor entry")
@@ -40,10 +41,10 @@ main :: proc() {
 	first_numel := first_storage.numel
 
 	ids := make([dynamic]core.Tensor_Id, 0, 128)
-	defer delete(ids)
 	append(&ids, first)
 	for i in 0 ..< 120 {
-		tid := core.create_zeros(.Native_CPU, []i64{i64(i % 5) + 1}, .F32)
+		tid, terr := core.create_zeros(.Native_CPU, []i64{i64(i % 5) + 1}, .F32)
+		if terr != "" { check(false, "tensor created during growth") }
 		check(tid.generation != 0, "tensor created during growth")
 		append(&ids, tid)
 	}
@@ -76,6 +77,7 @@ main :: proc() {
 	for &tid in ids {
 		core.release_tensor(&tid)
 	}
+	delete(ids)
 	live_t, live_s := core.registry_live_counts()
 	check(live_t == 0 && live_s == 0, "all entries released")
 	core.registry_shutdown()

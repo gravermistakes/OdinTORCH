@@ -5,6 +5,17 @@ import "core:c"
 // Opaque C handle. Its layout is defined by the C++ bridge, never by Odin.
 OT_Tensor :: struct {}
 
+OT_Tensor_Metadata :: struct {
+	rank:          i64,
+	shape:         [64]i64,
+	strides:       [64]i64,
+	storage_offset: i64,
+	numel:         i64,
+	dtype:         i64,
+	device_kind:   i64,
+	device_index:  i64,
+}
+
 foreign import odintorch "system:odintorch"
 
 @(default_calling_convention = "c")
@@ -36,6 +47,7 @@ foreign odintorch {
 	ot_tensor_requires_grad :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_is_leaf :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_is_contiguous :: proc(t: ^OT_Tensor) -> i32 ---
+	ot_tensor_inspect_metadata :: proc(t: ^OT_Tensor, out: ^OT_Tensor_Metadata) -> bool ---
 
 	ot_tensor_item_f64 :: proc(t: ^OT_Tensor, out: ^f64) -> bool ---
 	ot_tensor_item_i64 :: proc(t: ^OT_Tensor, out: ^i64) -> bool ---

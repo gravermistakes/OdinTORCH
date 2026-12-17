@@ -4,6 +4,98 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Adversarial corrections OT-001..OT-005 and provider capability split
+
+### Changes made
+
+- **Failing tests first (`tests/adversarial/run.pl` and probes)**: committed
+  `4932da5` added Perl-controlled adversarial regressions for OT-001..OT-005
+  and capability separation before implementing corrections. The baseline
+  failing suite failed all six subtests against the previous implementation.
+- **OT-001 native integer execution (`core/native_provider.odin`)**: replaced
+  f64-mediated integer paths with dtype-specific integer reads/writes and
+  exact two's-complement wrapping helpers. Covered add/sub/mul, neg/abs,
+  matmul, sum_all, sum_dim, min/max/argmax comparisons and index_select,
+  including exact I64 above 2^53 and boundary/overflow values; i32 reductions
+  promote to i64 and i32 matmul remains i32. Verified against independent
+  expectations and LibTorch differentially.
+- **OT-002 stable registry growth (`core/core.odin`)**: replaced the 65,536
+  entry reserve with fixed-size heap chunks referenced by a dynamic chunk
+  pointer array, free-list slot reuse, generation checks,
+  `registry_configure_initial_capacities`, `registry_memory_stats` and
+  deterministic `registry_shutdown`. Probe verifies pointer stability across
+  deliberately repeated growth with capacities 3/2 and native memory return
+  using `Tracking_Allocator` (zero bad frees).
+- **OT-003 actual output validation (`core/provider.odin`,
+  `core/native_provider.odin`, `torch/libtorch_provider.odin`,
+  `bridge/include/odintorch.h`, `bridge/src/odintorch.cpp`)**: added
+  `Actual_Output_Metadata`, `Provider_Ops.inspect_output`,
+  `validate_actual_output` and verification-only
+  `ot_tensor_inspect_metadata` returning actual `torch::Tensor` metadata.
+  The registered request metadata check and actual provider output check are
+  distinct; actual metadata never populates public semantics. Fixed layout
+  agreement: clone/to_dtype produce compact offset-zero contiguous output while
+  contiguous preserves an offset when input is already contiguous.
+- **OT-004 Futhark containment (`futhark/futhark.odin`,
+  `futhark/worker/main.odin`, `scripts/build.sh`)**: removed in-process fork
+  containment. Kernels and tensor adapters now `posix_spawn` the standalone
+  `odintorch_futhark_worker` executable, use a versioned binary framed protocol
+  over bounded non-blocking pipes, enforce monotonic `OT_FUTHARK_TIMEOUT_MS`
+  deadlines (default 10000 ms, max 600000 ms), check every waitpid result,
+  SIGKILL and reap on timeout/failure, and close descriptors deterministically.
+  Fault-injection shims target workers via `OT_FUTHARK_WORKER_PROCESS=1`.
+- **OT-005 strict observations (`tests/verification/Observations.pm`,
+  `tests/run.pl`)**: removed `0 + $_` coercion; numeric tokens are lexically
+  validated before conversion (strict integer tokens with i32/i64 range checks
+  for integer RESULT dtypes, strict decimal/exponent/nan/inf tokens for
+  floating dtypes), integer RESULT values remain canonical decimal strings,
+  and `compare_observations` moved into the module with exact canonical-string
+  integer comparison. Malformed tokens fail before conversion.
+- **Provider capability separation (`core/provider.odin`,
+  `core/native_provider.odin`, `torch/libtorch_provider.odin`,
+  `torch/torch.odin`, `futhark/futhark.odin`)**: split
+  `Storage_Capabilities` from `Kernel_Capabilities`, added
+  `Kernel_Provider_Ops`, `register_kernel_provider` and
+  `kernel_provider_capabilities_for`. Futhark registers as kernel provider
+  `"futhark"` with no storage provider registration; Native_CPU id is
+  `"native_cpu"` and LibTorch id is `"libtorch_cpu"`.
+- **Documentation**: reconciled `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`
+  (ADR-014), `ROADMAP.md` and `AGENTS.md` with the implemented corrections,
+  containment protocol, registry design, strict observation parsing and
+  storage/kernel capability contracts. Cleaned a Perl warning in the existing
+  convergence fixture without changing its assertion.
+
+### Verified results
+
+Environment: Linux x86-64, no GPU. LibTorch/PyTorch 2.7.1+cpu, Odin
+dev-2026-12, Futhark 0.30.1, Perl 5.36, CMake 4.5.1, clang 18.
+
+- `./scripts/build.sh`: **exit 0** (bridge, Futhark kernels, standalone worker
+  and Odin test binary all built).
+- `perl tests/adversarial/run.pl`: **exit 0, 6/6 subtests**:
+  - OT-001 native integer execution is dtype-specific and exact: **54/54**
+  - OT-002 registry stable growth and memory release: **11/11**
+  - OT-003 independent actual provider output validation: **7/7**
+  - OT-004 bounded Futhark containment and deterministic cleanup: **11/11**
+  - OT-005 observation lexical validation and exact integers: **23/23**
+  - Storage/kernel capability separation and Futhark kernel-provider
+    registration: **20/20**
+- `perl tests/run.pl --backend all`: **exit 0, 8/8 top-level TAP subtests**:
+  - Perl comparator self-tests (CI07): **13/13**
+  - Oracle and native inventories independently specified: **4/4**
+  - Futhark backend `c`: **94/94**
+  - Futhark backend `multicore`: **94/94**
+  - Native Odin CPU provider: **64/64**
+  - Differential provider equivalence (Native Odin vs LibTorch): **61/61**
+  - Architectural convergence regression suite: **2/2**
+  - Adversarial corrections OT-001..OT-005 and provider capability
+    separation: **1/1** (invokes standalone suite)
+- `perl tests/convergence/run.pl`: **exit 0, 7/7 requirements**:
+  Requirement 1 **38/38**, Requirement 2 **30/30**, Requirement 3 **15/15**,
+  Requirement 4 **41/41**, Requirement 5 **5/5**, Requirement 6 **14/14**,
+  Requirement 7 **5/5**.
+- `build/bin/odintorch_odin_tests`: **exit 0** (`ODIN_TESTS_PASSED`).
+
 ## 2026-12-17 — Architectural convergence completion (requirements 1–7)
 
 ### Changes made

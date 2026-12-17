@@ -10,10 +10,13 @@ Odin user code
    |
    +-- odintorch:core    (Tensor_Id/Storage_Id, generation-checked ownership,
    |                      Odin-owned semantic validation and primitives,
-   |                      provider registry and Provider_Ops contract,
+   |                      provider registry, storage/kernel capability split,
+   |                      Provider_Ops contract and actual-output verification,
    |                      Odin-owned differentiation across all providers)
    |       |
-   |       +-- core/provider.odin     (Exec_Request, Provider_Ops, contract checks)
+   |       +-- core/provider.odin     (Exec_Request, Provider_Ops, storage and
+   |       |                         kernel capabilities, kernel-only registry,
+   |       |                         Actual_Output_Metadata verification)
    |       +-- core/ops.odin          (semantic primitives and creation/copy helpers)
    |       +-- core/native_provider.odin (pure-Odin Native_CPU provider)
    |       +-- core/autograd.odin     (forward graph nodes, reverse-mode backward)
@@ -24,9 +27,12 @@ Odin user code
    |       |                                autograd or metadata delegation)
    |       +-- foreign ABI: bridge/include/odintorch.h -> libodintorch.so
    |
-   +-- odintorch:futhark (Context, Futhark c/multicore kernels, isolated worker
-                          containment on all supported paths, Odin-tracked
-                          tensor adapters for every provider)
+   +-- odintorch:futhark (Context, Futhark c/multicore kernels registered as a
+                          kernel-only provider, independently spawned worker
+                          containment with bounded deadlines on all supported
+                          paths, Odin-tracked tensor adapters for every provider)
+   +-- futhark/worker (standalone odintorch_futhark_worker executable; never
+                      forked from a multithreaded parent)
 ```
 
 Odin owns public tensor identity, shape/rank/stride/dtype/device validation,
@@ -81,7 +87,15 @@ be revisited if a stable C shim later covers the needed general API.
 ## Ownership and handle model
 
 Odin's registry owns public `Tensor_Id`/`Storage_Id` identity with generation
-checks and reference counts. A provider storage may hold an opaque LibTorch
+checks and reference counts. Entries live in fixed-size heap-allocated chunks
+(`Tensor_Chunk`/`Storage_Chunk`) referenced by a dynamic array of chunk
+pointers; growing the registry adds chunks and never moves existing entries,
+so pointers returned by `get_tensor`/`get_storage` stay valid across growth
+until their own slot is released. Dead slots are reused through free lists
+with generation increments. `registry_configure_initial_capacities` selects
+deliberately small chunk capacities before first use for stress verification,
+`registry_memory_stats` reports chunk/entry counts and allocated bytes, and
+`registry_shutdown` releases all chunks. A provider storage may hold an opaque LibTorch
 wrapper: a heap-allocated `ot_tensor` containing one reference-counted
 `torch::Tensor`. Each provider tensor result, including a gradient created
 through Odin's graph, gets its own wrapper. Operations borrow input handles.
@@ -92,8 +106,11 @@ The following lifetimes are distinct.
   aliased IDs are rejected by generation checks. Assignment copies the ID
   without acquiring a reference. Never use or destroy an alias after release.
 - **Storage.** Views such as transpose and slice can share Odin storage
-  metadata. `reshape` and `contiguous` may reuse storage. `detach` shares
-  storage but disconnects the result from the graph. `clone` copies the data.
+  metadata. `reshape` and `contiguous` may reuse storage; `contiguous`
+  preserves a nonzero offset when the input is already contiguous and compacts
+  non-contiguous inputs to offset zero. `detach` shares storage but disconnects
+  the result from the graph. `clone` copies the data into compact offset-zero
+  storage; `to_dtype` likewise produces compact offset-zero contiguous output.
   The LibTorch provider releases its native handle when the last Odin storage
   reference goes away.
 - **Inputs.** Shape arrays are borrowed for the duration of the native call.
@@ -152,9 +169,22 @@ entry in `core/provider.odin`.
   Reduce with `sum_all`, `mean_all`, `min_all`, `max_all`, `sum_dim`,
   `mean_dim` or `argmax`. The dimension reductions accept `keepdim`.
 - Shape, broadcasting, axis, dtype and device validation is performed in Odin
-  before provider execution; providers echo the requested output contract and
-  `validate_result_contract` rejects deviations. LibTorch primitives never
-  supply metadata, layout, broadcasting or autograd policy back to Odin.
+  before provider execution. `validate_result_contract` first checks the
+  metadata registered from the request, then independently asks the provider's
+  `inspect_output` hook for `Actual_Output_Metadata` (actual backing shape,
+  strides, offset, numel, dtype, device and byte extent) and compares it to
+  Odin-owned expectations. Provider-reported metadata is verification input
+  only and never populates registry metadata or public tensor semantics. The
+  LibTorch verification-only ABI `ot_tensor_inspect_metadata` reports actual
+  `torch::Tensor` metadata for that check; the native inspector also verifies
+  native storage byte counts and view bounds. LibTorch primitives never supply
+  metadata, layout, broadcasting or autograd policy back to Odin.
+- Native_CPU integer arithmetic uses dtype-specific integer execution rather
+  than conversion through f64. Binary add/sub/mul, neg, abs, matmul, sum_all,
+  sum_dim, min/max/argmax comparisons and index_select preserve exact i64 and
+  i32 values, including exact I64 behavior above 2^53 and two's-complement
+  wrapping overflow; i32 reductions promote to i64 and i32 matmul remains i32,
+  matching PyTorch 2.7.1 CPU semantics.
 
 ## Autograd
 
@@ -242,14 +272,25 @@ is zero. For example, m×0 times 0×n produces m×n zeros. Empty vector calls
 skip the kernel. Delete returned slices with the allocating Odin allocator.
 
 Every supported Futhark execution path has defined failure behavior through
-process containment: `vector_add`, `saxpy`, `row_sum_2d`, `matmul_2d`, and all
-four tensor adapters run the kernel in a disposable worker process with its
-own Futhark context. Native OOM aborts, crashes, signals, or short writes are
-converted into an owned error beginning `Futhark: isolated worker ...`.
-Each kernel and adapter has a recoverable `try_*` form returning that error;
-normal wrappers panic with the contained error instead of terminating the
-parent process. `try_vector_add_isolated` remains as a compatibility alias for
-the original isolated vector-add entry point.
+independent worker containment: `vector_add`, `saxpy`, `row_sum_2d`,
+`matmul_2d`, and all four tensor adapters spawn the standalone
+`build/bin/odintorch_futhark_worker` executable via `posix_spawn` (never
+`fork` in the parent), create a worker-local Futhark context, exchange a
+versioned binary-framed protocol over bounded non-blocking pipes, and enforce
+an `OT_FUTHARK_TIMEOUT_MS` monotonic deadline (default 10000 ms, bounded
+1..600000 ms). Every `waitpid` result is checked (including EINTR/NOHANG
+handling); on timeout or protocol failure the worker receives SIGKILL and is
+reaped deterministically, and all pipe descriptors are closed. OOM aborts,
+crashes, signals, short writes or timeouts become an owned error beginning
+`Futhark: isolated worker ...`. Each kernel and adapter has a recoverable
+`try_*` form returning that error; normal wrappers panic with the contained
+error instead of terminating the parent process. `try_vector_add_isolated`
+remains as a compatibility alias for the original isolated vector-add entry
+point. Futhark registers through `core.register_kernel_provider` as the
+kernel-only `"futhark"` provider (`Kernel_Capabilities`); it provides no
+storage capabilities and is not a tensor storage backend. Future BLAS, LAPACK,
+ROCm and CUDA integrations can use the same kernel-provider contract without
+implementing artificial tensor storage.
 
 Tensor adapters copy F32 data into Odin slices, then into Futhark arrays,
 copy results back through Odin slices into new tensors, and release
@@ -265,7 +306,9 @@ its config in use until context destruction, so the wrapper frees the
 context first and the config second. Generated arrays are released with
 their rank-specific free functions. Worker-local contexts follow the same
 rule, and kernel failures copy diagnostics and release the Futhark error
-string with `libc.free` inside the worker.## Validation architecture
+string with `libc.free` inside the worker.
+
+## Validation architecture
 
 - **C ABI smoke test** (`bridge/tests/smoke.c`): compiles as C (not C++),
   exercises creation, metadata, copy, autograd, error path (undersized buffer
@@ -280,13 +323,29 @@ string with `libc.free` inside the worker.## Validation architecture
 - **Independent observation inventories** (`tests/verification/Observations.pm`
   and `tests/run.pl`): Perl hard-codes the 38 oracle and 30 native observation
   names and rejects malformed, duplicate, missing or unexpected results rather
-  than allowing coverage to shrink silently.
+  than allowing coverage to shrink silently. `parse_result_lines` and
+  `parse_obs_lines` lexically validate every numeric token before conversion
+  (strict integer tokens with i32/i64 range checks for integer RESULT dtypes,
+  strict decimal/exponent/nan/inf tokens for floating dtypes), preserve
+  integer RESULT values as canonical decimal strings, and reject malformed
+  tokens with no numeric-coercion warnings. `Observations::compare_observations`
+  owns the comparator and compares integer observations as exact canonical
+  decimal strings rather than floating-point numbers.
 - **Convergence regression suite** (`tests/convergence/run.pl`): seven
   Perl-controlled subtests cover Odin-owned LibTorch differentiation (with an
   `LD_PRELOAD` shim forbidding public LibTorch autograd/metadata ABI symbols),
   native provider parity, Odin-owned semantic validation, containment across
   all Futhark paths under OOM injection, inventory integrity, provider
-  capabilities and documentation accuracy. `tests/run.pl` invokes this suite
+  capabilities and documentation accuracy.
+- **Adversarial regression suite** (`tests/adversarial/run.pl`): six
+  Perl-controlled subtests establish the OT-001..OT-005 corrections and
+  capability separation independently: native integer boundary/overflow probes
+  on both providers, chunked registry pointer-stability and memory diagnostics
+  under small initial capacities, faulty-provider actual-output mismatch
+  rejection plus layout operations, worker timeout/cleanup/multithreaded
+  containment probes and a source assertion that Futhark uses no in-process
+  fork, malformed observation tokens and exact integer comparison, and
+  storage/kernel capability registration. `tests/run.pl` invokes this suite
   as its final subtest.
 
 The comparison is reproducible because inputs and operation order are
