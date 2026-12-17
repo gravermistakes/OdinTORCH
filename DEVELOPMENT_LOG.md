@@ -4,6 +4,40 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase A: Architectural convergence baseline reproduction
+
+Updated `AGENTS.md` and `DECISIONS.md` (ADR-010–ADR-012) to establish
+Odin-owned computational semantics, provider boundaries, Perl verification
+authority, and Futhark allocation containment.
+
+### Baseline verification before implementation changes (`main @ e492aa6`)
+
+- `./scripts/test.sh` (Futhark `c`): 38/38 PyTorch reference comparisons passed;
+  C ABI smoke test passed.
+- `FUTHARK_BACKEND=multicore ./scripts/test.sh`: 38/38 PyTorch reference
+  comparisons passed.
+- `ctest --test-dir build/cmake --output-on-failure`: 2/2 passed
+  (`c_abi_smoke`, `c_finite_comparison`) on both builds.
+- `tests/contracts/run.sh all`: 17/18 passed, 1 failed (`smoke_comparator`
+  exited 1 due to NaN comparison in `bridge/tests/smoke.c`) on both builds.
+
+### Investigative CI01–CI07 reproduction (`perl tests/investigate_ci.pl`)
+
+- **CI01**: `futhark.vector_add_tensor` + `torch.mul` on `f(x) = (x+x)x` at
+  `x=3` produced `FORWARD=18 GRAD=6` instead of `GRAD=12` (silent graph
+  detachment).
+- **CI02**: Inspected `build/generated/odintorch_kernels.c` and confirmed
+  unchecked `malloc`/`calloc`/`realloc` calls and `assert((*out = ...) != NULL)`
+  in Futhark 0.30.1 generated code.
+- **CI03**: `torch.try_backward_ex(y, destroyed_seed)` silently substituted a
+  unit gradient (`ACCEPTED_GRAD=6`) instead of rejecting the destroyed seed.
+- **CI04**: `exp(3)` first and second derivatives yielded `20.085536923187668`,
+  emitting LibTorch's `create_graph` reference-cycle warning on stderr.
+- **CI05**: `torch.sum_dim(scalar, 0)` on a rank-0 tensor panicked with
+  `OdinTORCH: scalar tensor has no dimensions`.
+- **CI07**: `tests/contracts/run.sh oracle` failed (`smoke_comparator` missed
+  the NaN mismatch).
+
 ## 2026-12-17 — Independent finite comparison and open smoke failure
 
 Added `bridge/tests/finite_comparison.c` as a separate CTest. It copies F64
