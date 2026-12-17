@@ -4,6 +4,159 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase G: Documentation convergence and final verification
+
+### Changes made
+
+- Reconciled `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `AGENTS.md`, and
+  `DECISIONS.md` against the implemented Odin-owned computational architecture,
+  provider boundaries (`Native_CPU`, `LibTorch`, Futhark `c`/`multicore`),
+  Odin-owned reverse-mode differentiation, and Perl TAP verification.
+- Added `core.registry_shutdown()` in `core/core.odin` and called it in
+  `tests/native/main.odin`.
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **5/5 top-level TAP subtests passed**
+  - Comparator self-tests (CI07): **13/13**
+  - Futhark `c` backend: **93/93** (38 PyTorch oracle checks, 4 analytical math checks, 5 metamorphic checks, CTest 2/2, Contracts 18/18, CI02 normal + OOM fault-injection containment, CI01/CI03/CI04/CI05/CI07 investigative suite)
+  - Futhark `multicore` backend: **93/93**
+  - Native Odin CPU provider (no LibTorch, no Futhark): **33/33**
+  - Differential provider equivalence (Native Odin vs LibTorch): **30/30**
+
+## 2026-12-17 — Phases E & F: Native Odin provider, provider interchangeability, and Odin-owned differentiation
+
+### Changes made
+
+- `core/native_provider.odin`: implemented pure-Odin CPU reference provider
+  (`native_capabilities`, `native_zeros/ones/full/eye/arange/from_*`,
+  `native_to_*_slice`, `native_item_*`, `native_clone/to_dtype/reshape/transpose/slice/index_select`,
+  `native_binary/scalar_op/unary/matmul/sum_all/mean_all/min_all/max_all/sum_dim/mean_dim/argmax`)
+  with zero LibTorch or Futhark dependencies.
+- `core/autograd.odin`: implemented Odin-owned reverse-mode differentiation
+  (`Grad_Node`, topological backward pass, `create_graph` for higher-order
+  derivatives, `retain_graph`, `retain_grad`, `zero_grad`, `clear_grad`,
+  `no_grad`, explicit gradient seed validation, and Futhark-accelerated
+  differentiable ops `op_futhark_add_result`, `op_futhark_saxpy_result`,
+  `op_futhark_row_sum_result`, `op_futhark_matmul_result`).
+- Fixed 1-hop reference cycle in `.Exp` and `.Sqrt` backward nodes by saving
+  the input tensor instead of the output tensor; verified `registry_live_counts() == (0, 0)`.
+- `torch/torch.odin`, `futhark/futhark.odin`: added `Provider` selection
+  (`LibTorch`, `Native_CPU`), `set_provider`, `current_provider`, `provider_of`,
+  and wired Futhark tensor adapters on `.Native_CPU` tensors into Odin-owned
+  differentiation (resolving CI01: `f(x)=(x+x)x` at `x=3` produces `FORWARD=18`,
+  `GRAD=12`).
+- `tests/native/main.odin`: added standalone pure-Odin reference workload
+  (built and executed without LibTorch or Futhark).
+- `tests/run.pl`: added `--backend native` execution and differential provider
+  equivalence checks (Native Odin vs LibTorch).
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **5/5 top-level TAP subtests passed**
+  (`1..5`: comparator self-tests 13/13, Futhark `c` 93/93, Futhark `multicore`
+  93/93, Native Odin CPU provider 33/33, Differential equivalence 30/30).
+- `perl tests/investigate_ci.pl`: **5/5 passed** (`CI01`, `CI03`, `CI04`, `CI05`, `CI07`).
+
+## 2026-12-17 — Phase D: Odin-owned tensor identity, semantics, and generation-checked ownership
+
+### Changes made
+
+- `core/core.odin`: created pure-Odin `odintorch:core` package (zero
+  LibTorch/Futhark/C++ dependencies) owning `Tensor_Id`/`Storage_Id`
+  generation-checked registries, `retain_tensor`/`release_tensor`, and
+  centralized semantic validation (`checked_numel`, `compute_c_strides`,
+  `broadcast_shapes`, `infer_reshape`, `normalize_axis`, `reduction_shape`,
+  `promote_dtypes`, `check_device`).
+- `torch/torch.odin`: wired `Tensor` through `core.Tensor_Id` and added
+  `retain(t)` so stale/aliased handles are detected and rejected via generation
+  checks without dereferencing freed native pointers (CI06).
+- `tests/contracts/odin/main.odin`: added stale-alias and `retain` contract
+  assertions to `odin_controls`.
+
+### Verified results
+
+- `perl tests/run.pl --backend c`: passed all comparator self-tests (13/13) and
+  backend checks (92/92, including `odin_controls` and contract suite 18/18).
+
+## 2026-12-17 — Phase C: Perl-owned TAP verification architecture
+
+### Changes made
+
+- `tests/python/emit_oracle.py`: added PyTorch behavioral oracle serializer
+  emitting JSON only (no test selection, comparisons, or pass/fail logic).
+- `tests/investigative/oom_inject.c`, `tests/investigative/ci_probe.odin`:
+  added child-only `malloc` OOM fault injection (`liboom_inject.so`) and `ci02`
+  probe for isolated Futhark containment verification.
+- `tests/run.pl`: added Perl TAP (`Test::More`) verification suite supporting
+  `--backend all|c|multicore|native` with comparator self-tests (CI07),
+  PyTorch oracle comparison, independent analytical math assertions, metamorphic
+  invariants, CTest, contract suite, and CI02 OOM fault-injection containment.
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **3/3 top-level TAP subtests passed**
+  (13/13 comparator self-tests, 92/92 on `c`, 92/92 on `multicore`).
+
+## 2026-12-17 — Phase B: Computational integrity stabilization (CI01–CI07)
+
+### Changes made
+
+- **CI07** (`bridge/tests/smoke.c`): updated `check_close` to reject non-finite
+  `actual`, `expected`, and `tolerance` values (`!isfinite(...)`).
+- **CI03** (`torch/torch.odin`): changed `backward_ex` and `try_backward_ex`
+  to accept `gradient: Maybe(Tensor) = nil` so an explicit destroyed gradient
+  is validated and rejected rather than treated as an omitted unit gradient.
+- **CI05** (`bridge/src/odintorch.cpp`): implemented rank-0 scalar semantics
+  for `ot_tensor_sum_dim`, `ot_tensor_mean_dim`, and `ot_tensor_argmax` at
+  `dim=0` and `dim=-1` while keeping out-of-range axes rejected.
+- **CI01** (`futhark/futhark.odin`): added `reject_tracked` guard so raw
+  Futhark tensor adapters explicitly reject tracked (`requires_grad`) inputs
+  when grad mode is enabled instead of silently detaching the graph.
+- **CI02** (`futhark/futhark.odin`): added disposable subprocess containment
+  (`try_vector_add_isolated` via `posix.fork`/`pipe`/`waitpid`) to isolate
+  Futhark 0.30.1 unchecked allocations into recoverable Odin errors.
+
+### Verified results
+
+- `./scripts/test.sh`: C smoke test passed; 38/38 PyTorch reference checks passed.
+- `tests/contracts/run.sh all`: **18/18 passed, 0 failed, 0 errors** (including
+  `smoke_comparator`).
+
+## 2026-12-17 — Phase A: Architectural convergence baseline reproduction
+
+Updated `AGENTS.md` and `DECISIONS.md` (ADR-010–ADR-012) to establish
+Odin-owned computational semantics, provider boundaries, Perl verification
+authority, and Futhark allocation containment.
+
+### Baseline verification before implementation changes (`main @ e492aa6`)
+
+- `./scripts/test.sh` (Futhark `c`): 38/38 PyTorch reference comparisons passed;
+  C ABI smoke test passed.
+- `FUTHARK_BACKEND=multicore ./scripts/test.sh`: 38/38 PyTorch reference
+  comparisons passed.
+- `ctest --test-dir build/cmake --output-on-failure`: 2/2 passed
+  (`c_abi_smoke`, `c_finite_comparison`) on both builds.
+- `tests/contracts/run.sh all`: 17/18 passed, 1 failed (`smoke_comparator`
+  exited 1 due to NaN comparison in `bridge/tests/smoke.c`) on both builds.
+
+### Investigative CI01–CI07 reproduction (`perl tests/investigate_ci.pl`)
+
+- **CI01**: `futhark.vector_add_tensor` + `torch.mul` on `f(x) = (x+x)x` at
+  `x=3` produced `FORWARD=18 GRAD=6` instead of `GRAD=12` (silent graph
+  detachment).
+- **CI02**: Inspected `build/generated/odintorch_kernels.c` and confirmed
+  unchecked `malloc`/`calloc`/`realloc` calls and `assert((*out = ...) != NULL)`
+  in Futhark 0.30.1 generated code.
+- **CI03**: `torch.try_backward_ex(y, destroyed_seed)` silently substituted a
+  unit gradient (`ACCEPTED_GRAD=6`) instead of rejecting the destroyed seed.
+- **CI04**: `exp(3)` first and second derivatives yielded `20.085536923187668`,
+  emitting LibTorch's `create_graph` reference-cycle warning on stderr.
+- **CI05**: `torch.sum_dim(scalar, 0)` on a rank-0 tensor panicked with
+  `OdinTORCH: scalar tensor has no dimensions`.
+- **CI07**: `tests/contracts/run.sh oracle` failed (`smoke_comparator` missed
+  the NaN mismatch).
+
 ## 2026-12-17 — Independent finite comparison and open smoke failure
 
 Added `bridge/tests/finite_comparison.c` as a separate CTest. It copies F64

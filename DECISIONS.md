@@ -271,3 +271,59 @@ tensor. Existing independently owned gradient handles remain usable.
 would break callers relying on the buffer remaining available. Keep both
 operations and require callers to clear references after creating a gradient
 graph. Clients using the new symbol need a rebuilt bridge.
+
+## ADR-010: Odin owns tensor identity, semantics, and differentiation; providers accelerate primitives
+
+**Status:** Accepted 2026-12-17. Supersedes the LibTorch-centric ownership and autograd assumptions in ADR-001/ADR-002.
+
+**Context.** Binding Odin directly to LibTorch as the sole owner of tensor
+identity, shape validation, and autograd caused silent graph detachment across
+Futhark kernels (CI01), stale handle aliasing hazards (CI06), and inconsistent
+axis validation (CI05).
+
+**Decision.** Odin owns public `Tensor` identity, logical shape/rank/dtype/strides,
+generation-checked storage lifetimes, semantic validation, provider selection,
+and the reverse-mode differentiation graph. LibTorch and Futhark are
+replaceable acceleration providers behind explicit provider contracts, alongside
+a pure Odin CPU reference provider.
+
+**Consequences.** Public mathematical meaning is independent of whichever
+provider executes an operation. Providers can be swapped and differentially
+tested. Unsupported tracked operations reject tracked inputs rather than
+silently detaching.
+
+## ADR-011: Perl owns verification orchestration and assertions; Python is oracle-only
+
+**Status:** Accepted 2026-12-17. Supersedes ADR-007's Python-owned comparison assertions.
+
+**Context.** Having `tests/python/check_reference.py` own test pass/fail
+decisions coupled verification authority to PyTorch and left non-PyTorch checks
+(analytical math, metamorphic invariants, fault injection, provider
+equivalence) fragmented.
+
+**Decision.** Perl (`tests/run.pl`) is the primary verification authority using
+TAP (`Test::More`). Python is restricted to running PyTorch as an external
+oracle and serializing its observations.
+
+**Consequences.** Mathematical correctness is checked independently via
+analytical fixtures, metamorphic properties, differential provider checks, and
+fault injection, in addition to PyTorch oracle comparison.
+
+## ADR-012: Subprocess containment for Futhark 0.30.1 unchecked allocations
+
+**Status:** Accepted 2026-12-17. Extends ADR-005.
+
+**Context.** Inspection of Futhark 0.30.1's generated C runtime
+(`build/generated/odintorch_kernels.c`) shows unchecked `malloc`/`calloc`/`realloc`
+calls and `assert((*out = ...) != NULL)` in entry points. On allocation
+failure, the generated library aborts the process rather than returning a
+recoverable error (CI02).
+
+**Decision.** Isolate Futhark kernel execution behind a disposable worker
+subprocess containment boundary when fault-isolated or recoverable execution is
+required, so any native OOM abort or crash is caught via process exit status
+and reported as an explicit OdinTORCH error without crashing the caller.
+
+**Consequences.** Futhark's C and multicore backends remain usable without
+modifying generated C sources, and allocation-failure behavior is defined and
+testable.

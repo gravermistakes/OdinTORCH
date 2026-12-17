@@ -9,6 +9,9 @@ package futhark
 import "core:c"
 import "core:c/libc"
 import "core:fmt"
+import "core:strings"
+import "core:sys/posix"
+import "odintorch:core"
 import "odintorch:torch"
 
 Futhark_Config_Handle :: struct {}
@@ -198,7 +201,19 @@ saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> []f32 {
 }
 
 @(private = "file")
+reject_tracked :: proc(t: torch.Tensor, kernel_name: string) {
+	if torch.provider_of(t) == .Native_CPU {
+		return
+	}
+	if torch.grad_enabled() && torch.requires_grad(t) {
+		panic(fmt.aprintf("Futhark %s: tracked input is not supported on LibTorch tensors without Odin-owned differentiation; use Native_CPU provider, detach, or disable grad", kernel_name))
+	}
+}
+
+@(private = "file")
 validate_tensor_inputs :: proc(a, b: torch.Tensor, kernel_name: string) {
+	reject_tracked(a, kernel_name)
+	reject_tracked(b, kernel_name)
 	if torch.dtype(a) != .F32 || torch.dtype(b) != .F32 {
 		panic(fmt.aprintf("Futhark %s: tensor inputs must have dtype F32", kernel_name))
 	}
@@ -224,6 +239,13 @@ vector_add_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{i64(len(result_data))}
+	if torch.provider_of(a) == .Native_CPU && torch.provider_of(b) == .Native_CPU {
+		tid, err := core.op_futhark_add_result(a.id, b.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
@@ -239,6 +261,13 @@ saxpy_tensor :: proc(ctx: ^Context, alpha: f32, x, y: torch.Tensor) -> torch.Ten
 	defer delete(result_data)
 
 	result_shape := []i64{i64(len(result_data))}
+	if torch.provider_of(x) == .Native_CPU && torch.provider_of(y) == .Native_CPU {
+		tid, err := core.op_futhark_saxpy_result(alpha, x.id, y.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
@@ -305,6 +334,7 @@ matmul_2d :: proc(ctx: ^Context, a, b: []f32, m, k, n: i64) -> []f32 {
 
 // row_sum_tensor sums each row of a 2-D F32 tensor via Futhark (explicit copy).
 row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> torch.Tensor {
+	reject_tracked(t, "row_sum")
 	if torch.dtype(t) != .F32 || torch.rank(t) != 2 {
 		panic("Futhark row_sum_tensor: input must be a 2-D F32 tensor")
 	}
@@ -317,11 +347,20 @@ row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{dims[0]}
+	if torch.provider_of(t) == .Native_CPU {
+		tid, err := core.op_futhark_row_sum_result(t.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
 // matmul_tensor multiplies two 2-D F32 tensors via Futhark (explicit copy).
 matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
+	reject_tracked(a, "matmul")
+	reject_tracked(b, "matmul")
 	if torch.dtype(a) != .F32 || torch.dtype(b) != .F32 {
 		panic("Futhark matmul_tensor: inputs must have dtype F32")
 	}
@@ -344,5 +383,132 @@ matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{a_dims[0], b_dims[1]}
+	if torch.provider_of(a) == .Native_CPU && torch.provider_of(b) == .Native_CPU {
+		tid, err := core.op_futhark_matmul_result(a.id, b.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
+}
+
+// Subprocess containment (CI02) ----------------------------------------------
+//
+// Futhark 0.30.1 generated C uses unchecked malloc/calloc/realloc and asserts
+// non-NULL output allocations. Running a kernel inside a disposable child
+// process isolates any native OOM abort or crash and converts it into a
+// recoverable Odin error string (free with delete(err)).
+
+@(private = "file")
+write_all_fd :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> bool {
+	p := cast([^]u8)buf
+	written := 0
+	for written < nbytes {
+		n := posix.write(fd, &p[written], uint(nbytes - written))
+		if n <= 0 {
+			return false
+		}
+		written += int(n)
+	}
+	return true
+}
+
+@(private = "file")
+read_all_fd :: proc(fd: posix.FD, buf: rawptr, nbytes: int) -> int {
+	p := cast([^]u8)buf
+	total := 0
+	for total < nbytes {
+		n := posix.read(fd, &p[total], uint(nbytes - total))
+		if n <= 0 {
+			break
+		}
+		total += int(n)
+	}
+	return total
+}
+
+@(private = "file")
+run_isolated_f32 :: proc(expected_len: int, worker: proc(ctx: ^Context) -> []f32) -> ([]f32, string) {
+	if expected_len == 0 {
+		return make([]f32, 0), ""
+	}
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK {
+		return nil, strings.clone("Futhark: failed to create containment pipe")
+	}
+	pid := posix.fork()
+	if pid < 0 {
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return nil, strings.clone("Futhark: failed to fork containment worker")
+	}
+	if pid == 0 {
+		posix.close(fds[0])
+		ctx := create_context()
+		res := worker(&ctx)
+		ok := len(res) == expected_len && write_all_fd(fds[1], raw_data(res), expected_len * size_of(f32))
+		delete(res)
+		destroy_context(&ctx)
+		posix.close(fds[1])
+		posix._exit(0 if ok else 1)
+	}
+	posix.close(fds[1])
+	out := make([]f32, expected_len)
+	got_bytes := read_all_fd(fds[0], raw_data(out), expected_len * size_of(f32))
+	posix.close(fds[0])
+	status: c.int = 0
+	_ = posix.waitpid(pid, &status, {})
+	if !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 || got_bytes != expected_len * size_of(f32) {
+		delete(out)
+		if posix.WIFSIGNALED(status) {
+			return nil, fmt.aprintf("Futhark: isolated worker aborted with signal %d", posix.WTERMSIG(status))
+		}
+		return nil, fmt.aprintf("Futhark: isolated worker failed (exit %d)", posix.WEXITSTATUS(status))
+	}
+	return out, ""
+}
+
+try_vector_add_isolated :: proc(a, b: []f32) -> ([]f32, string) {
+	if len(a) != len(b) {
+		return nil, strings.clone("Futhark vector_add: input lengths differ")
+	}
+	n := len(a)
+	if n == 0 {
+		return make([]f32, 0), ""
+	}
+	fds: [2]posix.FD
+	if posix.pipe(&fds) != .OK {
+		return nil, strings.clone("Futhark: failed to create containment pipe")
+	}
+	pid := posix.fork()
+	if pid < 0 {
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return nil, strings.clone("Futhark: failed to fork containment worker")
+	}
+	if pid == 0 {
+		posix.close(fds[0])
+		ctx := create_context()
+		res := vector_add(&ctx, a, b)
+		ok := len(res) == n && write_all_fd(fds[1], raw_data(res), n * size_of(f32))
+		delete(res)
+		destroy_context(&ctx)
+		posix.close(fds[1])
+		posix._exit(0 if ok else 1)
+	}
+	posix.close(fds[1])
+	out := make([]f32, n)
+	got_bytes := read_all_fd(fds[0], raw_data(out), n * size_of(f32))
+	posix.close(fds[0])
+	status: c.int = 0
+	_ = posix.waitpid(pid, &status, {})
+	if !posix.WIFEXITED(status) || posix.WEXITSTATUS(status) != 0 || got_bytes != n * size_of(f32) {
+		delete(out)
+		if posix.WIFSIGNALED(status) {
+			return nil, fmt.aprintf("Futhark: isolated worker aborted with signal %d", posix.WTERMSIG(status))
+		}
+		return nil, fmt.aprintf("Futhark: isolated worker failed (exit %d)", posix.WEXITSTATUS(status))
+	}
+	return out, ""
 }

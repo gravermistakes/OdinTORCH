@@ -1,0 +1,1060 @@
+// Odin-owned reverse-mode automatic differentiation and differentiable
+// computational operations over the native CPU reference provider (and
+// pluggable accelerated kernels such as Futhark).
+package core
+
+import "core:fmt"
+import "core:math"
+import "core:slice"
+import "core:strings"
+
+@(private = "file")
+g_grad_enabled := true
+
+No_Grad_Guard :: struct {
+	previous: bool,
+}
+
+grad_enabled :: proc() -> bool {
+	return g_grad_enabled
+}
+
+set_grad_enabled :: proc(enabled: bool) -> bool {
+	prev := g_grad_enabled
+	g_grad_enabled = enabled
+	return prev
+}
+
+begin_no_grad :: proc() -> No_Grad_Guard {
+	return No_Grad_Guard{previous = set_grad_enabled(false)}
+}
+
+end_no_grad :: proc(g: No_Grad_Guard) {
+	_ = set_grad_enabled(g.previous)
+}
+
+Grad_Op :: enum {
+	Add,
+	Sub,
+	Mul,
+	Div,
+	Matmul,
+	Add_Scalar,
+	Sub_Scalar,
+	Mul_Scalar,
+	Div_Scalar,
+	Pow_Scalar,
+	Neg,
+	Abs,
+	Exp,
+	Log,
+	Sqrt,
+	Sin,
+	Cos,
+	Sum_All,
+	Sum_Dim,
+	Mean_All,
+	Mean_Dim,
+	Reshape,
+	Transpose,
+	Futhark_Saxpy,
+	Futhark_Row_Sum,
+}
+
+Grad_Node :: struct {
+	ref_count:    int,
+	op:           Grad_Op,
+	inputs:       [2]Tensor_Id,
+	num_inputs:   int,
+	saved:        [2]Tensor_Id,
+	num_saved:    int,
+	next_nodes:   [2]^Grad_Node,
+	scalar:       f64,
+	axis:         i64,
+	keepdim:      bool,
+	dim0:         i64,
+	dim1:         i64,
+	input_shapes: [2][]i64,
+	output_id:    Tensor_Id, // non-owning weak reference for retained non-leaf grad check
+}
+
+retain_grad_node :: proc(n: ^Grad_Node) -> ^Grad_Node {
+	if n != nil {
+		n.ref_count += 1
+	}
+	return n
+}
+
+release_grad_node :: proc(np: ^^Grad_Node) {
+	if np == nil || np^ == nil {
+		return
+	}
+	n := np^
+	np^ = nil
+	n.ref_count -= 1
+	if n.ref_count <= 0 {
+		for i in 0 ..< n.num_saved {
+			release_tensor(&n.saved[i])
+		}
+		for i in 0 ..< n.num_inputs {
+			release_grad_node(&n.next_nodes[i])
+			if n.input_shapes[i] != nil {
+				delete(n.input_shapes[i])
+			}
+			// Release retained leaf/input references held by the graph node.
+			release_tensor(&n.inputs[i])
+		}
+		free(n)
+	}
+}
+
+@(private = "file")
+make_grad_node :: proc(op: Grad_Op, out_id: Tensor_Id) -> ^Grad_Node {
+	n := new(Grad_Node)
+	n.ref_count = 1
+	n.op = op
+	n.output_id = out_id
+	return n
+}
+
+@(private = "file")
+attach_input :: proc(node: ^Grad_Node, slot: int, tid: Tensor_Id) {
+	e, ok := get_tensor(tid)
+	if !ok {
+		return
+	}
+	retained, _ := retain_tensor(tid)
+	node.inputs[slot] = retained
+	node.input_shapes[slot] = slice.clone(e.shape)
+	if e.grad_node != nil {
+		node.next_nodes[slot] = retain_grad_node(e.grad_node)
+	}
+	if slot + 1 > node.num_inputs {
+		node.num_inputs = slot + 1
+	}
+}
+
+@(private = "file")
+save_tensor :: proc(node: ^Grad_Node, slot: int, tid: Tensor_Id) {
+	retained, ok := retain_tensor(tid)
+	if ok {
+		node.saved[slot] = retained
+		if slot + 1 > node.num_saved {
+			node.num_saved = slot + 1
+		}
+	}
+}
+
+// Tracked Odin-owned forward operations --------------------------------------
+
+op_binary :: proc(a_id, b_id: Tensor_Id, op: Binary_Op) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+
+	out_id, err := native_binary(a_id, b_id, op)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		gop: Grad_Op
+		switch op {
+		case .Add: gop = .Add
+		case .Sub: gop = .Sub
+		case .Mul: gop = .Mul
+		case .Div: gop = .Div
+		}
+		node := make_grad_node(gop, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		if op == .Mul || op == .Div {
+			save_tensor(node, 0, a_id)
+			save_tensor(node, 1, b_id)
+		}
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+// Futhark-accelerated tracked binary addition (CI01: preserves Odin graph!).
+// The caller supplies the raw F32 result slice computed by Futhark; Odin owns
+// the output tensor, shape, and differentiation graph node.
+op_futhark_add_result :: proc(a_id, b_id: Tensor_Id, result_data: []f32, shape: []i64) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+
+	out_id, err := native_from_f32(result_data, shape, .F32, false, a.device)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Add, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_futhark_saxpy_result :: proc(alpha: f32, x_id, y_id: Tensor_Id, result_data: []f32, shape: []i64) -> (Tensor_Id, string) {
+	x, xok := get_tensor(x_id)
+	if !xok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor x") }
+	y, yok := get_tensor(y_id)
+	if !yok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor y") }
+
+	out_id, err := native_from_f32(result_data, shape, .F32, false, x.device)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && (x.requires_grad || y.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Futhark_Saxpy, out_id)
+		node.scalar = f64(alpha)
+		attach_input(node, 0, x_id)
+		attach_input(node, 1, y_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_futhark_row_sum_result :: proc(x_id: Tensor_Id, result_data: []f32, shape: []i64) -> (Tensor_Id, string) {
+	x, xok := get_tensor(x_id)
+	if !xok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor x") }
+
+	out_id, err := native_from_f32(result_data, shape, .F32, false, x.device)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && x.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Futhark_Row_Sum, out_id)
+		node.axis = 1
+		node.keepdim = false
+		attach_input(node, 0, x_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_futhark_matmul_result :: proc(a_id, b_id: Tensor_Id, result_data: []f32, shape: []i64) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+
+	out_id, err := native_from_f32(result_data, shape, .F32, false, a.device)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Matmul, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		save_tensor(node, 0, a_id)
+		save_tensor(node, 1, b_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_scalar :: proc(a_id: Tensor_Id, scalar: f64, op: Binary_Op, is_pow := false) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_scalar_op(a_id, scalar, op, is_pow)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		gop: Grad_Op
+		if is_pow {
+			gop = .Pow_Scalar
+		} else {
+			switch op {
+			case .Add: gop = .Add_Scalar
+			case .Sub: gop = .Sub_Scalar
+			case .Mul: gop = .Mul_Scalar
+			case .Div: gop = .Div_Scalar
+			}
+		}
+		node := make_grad_node(gop, out_id)
+		node.scalar = scalar
+		attach_input(node, 0, a_id)
+		if is_pow {
+			save_tensor(node, 0, a_id)
+		}
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_unary :: proc(a_id: Tensor_Id, op: Unary_Op) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_unary(a_id, op)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		gop: Grad_Op
+		switch op {
+		case .Neg:  gop = .Neg
+		case .Abs:  gop = .Abs
+		case .Exp:  gop = .Exp
+		case .Log:  gop = .Log
+		case .Sqrt: gop = .Sqrt
+		case .Sin:  gop = .Sin
+		case .Cos:  gop = .Cos
+		}
+		node := make_grad_node(gop, out_id)
+		attach_input(node, 0, a_id)
+		if op == .Exp || op == .Sqrt || op == .Abs || op == .Log || op == .Sin || op == .Cos {
+			save_tensor(node, 0, a_id)
+		}
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_matmul :: proc(a_id, b_id: Tensor_Id) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor a") }
+	b, bok := get_tensor(b_id)
+	if !bok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor b") }
+
+	out_id, err := native_matmul(a_id, b_id)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && (a.requires_grad || b.requires_grad) {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Matmul, out_id)
+		attach_input(node, 0, a_id)
+		attach_input(node, 1, b_id)
+		save_tensor(node, 0, a_id)
+		save_tensor(node, 1, b_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_sum_all :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_sum_all(a_id)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Sum_All, out_id)
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_mean_all :: proc(a_id: Tensor_Id) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_mean_all(a_id)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Mean_All, out_id)
+		n, _ := checked_numel(a.shape)
+		node.scalar = f64(n)
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_sum_dim :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	rank := i64(len(a.shape))
+	d, derr := normalize_axis(dim, rank, true)
+	if derr != "" { return Tensor_Id{}, derr }
+
+	out_id, err := native_sum_dim(a_id, d, keepdim)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Sum_Dim, out_id)
+		node.axis = d
+		node.keepdim = keepdim
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_mean_dim :: proc(a_id: Tensor_Id, dim: i64, keepdim: bool) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+	rank := i64(len(a.shape))
+	d, derr := normalize_axis(dim, rank, true)
+	if derr != "" { return Tensor_Id{}, derr }
+
+	out_id, err := native_mean_dim(a_id, d, keepdim)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Mean_Dim, out_id)
+		node.axis = d
+		node.keepdim = keepdim
+		node.scalar = f64(a.shape[d]) if rank > 0 else 1.0
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_reshape :: proc(a_id: Tensor_Id, new_shape: []i64) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_reshape(a_id, new_shape)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Reshape, out_id)
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+op_transpose :: proc(a_id: Tensor_Id, dim0, dim1: i64) -> (Tensor_Id, string) {
+	a, aok := get_tensor(a_id)
+	if !aok { return Tensor_Id{}, strings.clone("OdinTORCH: stale Tensor") }
+
+	out_id, err := native_transpose(a_id, dim0, dim1)
+	if err != "" { return Tensor_Id{}, err }
+
+	if g_grad_enabled && a.requires_grad {
+		out_e, _ := get_tensor(out_id)
+		out_e.requires_grad = true
+		out_e.is_leaf = false
+		node := make_grad_node(.Transpose, out_id)
+		node.dim0 = dim0
+		node.dim1 = dim1
+		attach_input(node, 0, a_id)
+		out_e.grad_node = node
+	}
+	return out_id, ""
+}
+
+// Gradient accumulation, retention, zeroing, clearing ------------------------
+
+op_retain_grad :: proc(tid: Tensor_Id) -> string {
+	e, ok := get_tensor(tid)
+	if !ok { return strings.clone("OdinTORCH: stale Tensor") }
+	if !e.requires_grad {
+		return strings.clone("OdinTORCH: cannot retain_grad on a tensor that does not require grad")
+	}
+	e.retains_grad = true
+	return ""
+}
+
+op_zero_grad :: proc(tid: Tensor_Id) -> string {
+	e, ok := get_tensor(tid)
+	if !ok { return strings.clone("OdinTORCH: stale Tensor") }
+	if e.grad_id.generation == 0 {
+		return ""
+	}
+	ge, gok := get_tensor(e.grad_id)
+	if !gok {
+		e.grad_id = Tensor_Id{}
+		return ""
+	}
+	gs, sok := get_storage(ge.storage)
+	if sok {
+		for i in 0 ..< gs.numel {
+			write_elem_f64_at(gs, i, 0.0)
+		}
+	}
+	return ""
+}
+
+op_clear_grad :: proc(tid: Tensor_Id) -> string {
+	e, ok := get_tensor(tid)
+	if !ok { return strings.clone("OdinTORCH: stale Tensor") }
+	if e.grad_id.generation != 0 {
+		gid := e.grad_id
+		e.grad_id = Tensor_Id{}
+		release_tensor(&gid)
+	}
+	return ""
+}
+
+op_has_grad :: proc(tid: Tensor_Id) -> (bool, string) {
+	e, ok := get_tensor(tid)
+	if !ok { return false, strings.clone("OdinTORCH: stale Tensor") }
+	if !e.is_leaf && !e.retains_grad {
+		return false, ""
+	}
+	return e.grad_id.generation != 0, ""
+}
+
+op_grad :: proc(tid: Tensor_Id) -> (Tensor_Id, bool, string) {
+	e, ok := get_tensor(tid)
+	if !ok { return Tensor_Id{}, false, strings.clone("OdinTORCH: stale Tensor") }
+	if !e.is_leaf && !e.retains_grad {
+		return Tensor_Id{}, false, ""
+	}
+	if e.grad_id.generation == 0 {
+		return Tensor_Id{}, false, ""
+	}
+	retained, rok := retain_tensor(e.grad_id)
+	if !rok {
+		return Tensor_Id{}, false, ""
+	}
+	return retained, true, ""
+}
+
+// Reverse-mode backward pass -------------------------------------------------
+
+@(private = "file")
+reduce_grad_to_shape :: proc(grad_id: Tensor_Id, target_shape: []i64) -> (Tensor_Id, string) {
+	g, gok := get_tensor(grad_id)
+	if !gok { return Tensor_Id{}, strings.clone("OdinTORCH: stale grad tensor") }
+	if shapes_equal(g.shape, target_shape) {
+		retained, _ := retain_tensor(grad_id)
+		return retained, ""
+	}
+	cur, _ := retain_tensor(grad_id)
+	// Sum extra leading dimensions
+	for len(get_tensor_shape_helper(cur)) > len(target_shape) {
+		next, err := op_sum_dim(cur, 0, false)
+		release_tensor(&cur)
+		if err != "" { return Tensor_Id{}, err }
+		cur = next
+	}
+	// Sum broadcasted size-1 dimensions
+	for i in 0 ..< len(target_shape) {
+		cs := get_tensor_shape_helper(cur)
+		if target_shape[i] == 1 && cs[i] != 1 {
+			next, err := op_sum_dim(cur, i64(i), true)
+			release_tensor(&cur)
+			if err != "" { return Tensor_Id{}, err }
+			cur = next
+		}
+	}
+	return cur, ""
+}
+
+@(private = "file")
+get_tensor_shape_helper :: proc(tid: Tensor_Id) -> []i64 {
+	e, ok := get_tensor(tid)
+	if !ok { return nil }
+	return e.shape
+}
+
+@(private = "file")
+accumulate_grad :: proc(target_id: Tensor_Id, incoming_id: Tensor_Id, target_shape: []i64, node_map: ^map[^Grad_Node]Tensor_Id) -> string {
+	target, tok := get_tensor(target_id)
+	if !tok || !target.requires_grad {
+		return ""
+	}
+	reduced, rerr := reduce_grad_to_shape(incoming_id, target_shape)
+	if rerr != "" { return rerr }
+
+	if target.grad_node != nil {
+		// Accumulate for intermediate node in topological map
+		if existing, has := node_map[target.grad_node]; has {
+			summed, serr := op_binary(existing, reduced, .Add)
+			release_tensor(&existing)
+			release_tensor(&reduced)
+			if serr != "" { return serr }
+			node_map[target.grad_node] = summed
+		} else {
+			retained, _ := retain_tensor(reduced)
+			node_map[target.grad_node] = retained
+			release_tensor(&reduced)
+		}
+		// Also store into .grad if retain_grad() was requested on this non-leaf
+		if target.retains_grad {
+			if target.grad_id.generation == 0 {
+				retained, _ := retain_tensor(node_map[target.grad_node])
+				target.grad_id = retained
+			} else {
+				summed, serr := op_binary(target.grad_id, node_map[target.grad_node], .Add)
+				if serr != "" { return serr }
+				old := target.grad_id
+				target.grad_id = summed
+				release_tensor(&old)
+			}
+		}
+	} else {
+		// Leaf tensor: accumulate directly into target.grad_id
+		if target.grad_id.generation == 0 {
+			target.grad_id = reduced
+		} else {
+			summed, serr := op_binary(target.grad_id, reduced, .Add)
+			release_tensor(&reduced)
+			if serr != "" { return serr }
+			old := target.grad_id
+			target.grad_id = summed
+			release_tensor(&old)
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+topo_visit :: proc(node: ^Grad_Node, visited: ^map[^Grad_Node]bool, order: ^[dynamic]^Grad_Node) {
+	if node == nil || node in visited {
+		return
+	}
+	visited[node] = true
+	for i in 0 ..< node.num_inputs {
+		topo_visit(node.next_nodes[i], visited, order)
+	}
+	append(order, node)
+}
+
+op_backward_ex :: proc(
+	t_id: Tensor_Id,
+	gradient: Maybe(Tensor_Id) = nil,
+	retain_graph := false,
+	create_graph := false,
+) -> string {
+	t, tok := get_tensor(t_id)
+	if !tok {
+		return strings.clone("OdinTORCH: use of an uninitialized or destroyed Tensor")
+	}
+	if !t.requires_grad {
+		return strings.clone("OdinTORCH: tensor does not require grad and does not have a grad_fn")
+	}
+
+	var_seed: Tensor_Id
+	if g_id, has_seed := gradient.?; has_seed {
+		g, gok := get_tensor(g_id)
+		if !gok {
+			return strings.clone("OdinTORCH: explicit gradient tensor is stale or destroyed")
+		}
+		if !shapes_equal(g.shape, t.shape) {
+			return fmt.aprintf("OdinTORCH: explicit gradient shape does not match tensor shape")
+		}
+		var_seed, _ = retain_tensor(g_id)
+	} else {
+		n, _ := checked_numel(t.shape)
+		if n != 1 {
+			return strings.clone("OdinTORCH: grad can be implicitly created only for scalar outputs")
+		}
+		seed, serr := native_ones(t.shape, t.dtype, false, t.device)
+		if serr != "" { return serr }
+		var_seed = seed
+	}
+	defer release_tensor(&var_seed)
+
+	if t.is_leaf {
+		// Leaf backward directly accumulates into t.grad_id
+		prev_grad_mode := set_grad_enabled(create_graph)
+		defer set_grad_enabled(prev_grad_mode)
+		dummy := make(map[^Grad_Node]Tensor_Id)
+		defer delete(dummy)
+		return accumulate_grad(t_id, var_seed, t.shape, &dummy)
+	}
+
+	if t.grad_node == nil {
+		return strings.clone("OdinTORCH: trying to backward through the graph a second time without retain_graph=true")
+	}
+
+	visited := make(map[^Grad_Node]bool)
+	defer delete(visited)
+	order := make([dynamic]^Grad_Node)
+	defer delete(order)
+	topo_visit(t.grad_node, &visited, &order)
+
+	node_grads := make(map[^Grad_Node]Tensor_Id)
+	defer {
+		for _, gid in node_grads {
+			g := gid
+			release_tensor(&g)
+		}
+		delete(node_grads)
+	}
+
+	retained_seed, _ := retain_tensor(var_seed)
+	node_grads[t.grad_node] = retained_seed
+	if t.retains_grad {
+		prev_gm := set_grad_enabled(create_graph)
+		if t.grad_id.generation == 0 {
+			r, _ := retain_tensor(var_seed)
+			t.grad_id = r
+		} else {
+			summed, serr := op_binary(t.grad_id, var_seed, .Add)
+			if serr != "" {
+				set_grad_enabled(prev_gm)
+				return serr
+			}
+			old := t.grad_id
+			t.grad_id = summed
+			release_tensor(&old)
+		}
+		set_grad_enabled(prev_gm)
+	}
+
+	prev_grad_mode := set_grad_enabled(create_graph)
+	defer set_grad_enabled(prev_grad_mode)
+
+	for idx := len(order) - 1; idx >= 0; idx -= 1 {
+		node := order[idx]
+		grad_out, has_g := node_grads[node]
+		if !has_g {
+			continue
+		}
+
+		switch node.op {
+		case .Add:
+			if e := accumulate_grad(node.inputs[0], grad_out, node.input_shapes[0], &node_grads); e != "" { return e }
+			if e := accumulate_grad(node.inputs[1], grad_out, node.input_shapes[1], &node_grads); e != "" { return e }
+		case .Sub:
+			if e := accumulate_grad(node.inputs[0], grad_out, node.input_shapes[0], &node_grads); e != "" { return e }
+			neg_g, err := op_unary(grad_out, .Neg)
+			if err != "" { return err }
+			e := accumulate_grad(node.inputs[1], neg_g, node.input_shapes[1], &node_grads)
+			release_tensor(&neg_g)
+			if e != "" { return e }
+		case .Mul:
+			g0, err0 := op_binary(grad_out, node.saved[1], .Mul)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+
+			g1, err1 := op_binary(grad_out, node.saved[0], .Mul)
+			if err1 != "" { return err1 }
+			e1 := accumulate_grad(node.inputs[1], g1, node.input_shapes[1], &node_grads)
+			release_tensor(&g1)
+			if e1 != "" { return e1 }
+		case .Div:
+			g0, err0 := op_binary(grad_out, node.saved[1], .Div)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+
+			num, err_n := op_binary(grad_out, node.saved[0], .Mul)
+			if err_n != "" { return err_n }
+			neg_num, err_nn := op_unary(num, .Neg)
+			release_tensor(&num)
+			if err_nn != "" { return err_nn }
+			sq_b, err_s := op_binary(node.saved[1], node.saved[1], .Mul)
+			if err_s != "" { release_tensor(&neg_num); return err_s }
+			g1, err1 := op_binary(neg_num, sq_b, .Div)
+			release_tensor(&neg_num)
+			release_tensor(&sq_b)
+			if err1 != "" { return err1 }
+			e1 := accumulate_grad(node.inputs[1], g1, node.input_shapes[1], &node_grads)
+			release_tensor(&g1)
+			if e1 != "" { return e1 }
+		case .Matmul:
+			bt, err_bt := op_transpose(node.saved[1], 0, 1)
+			if err_bt != "" { return err_bt }
+			g0, err0 := op_matmul(grad_out, bt)
+			release_tensor(&bt)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+
+			at, err_at := op_transpose(node.saved[0], 0, 1)
+			if err_at != "" { return err_at }
+			g1, err1 := op_matmul(at, grad_out)
+			release_tensor(&at)
+			if err1 != "" { return err1 }
+			e1 := accumulate_grad(node.inputs[1], g1, node.input_shapes[1], &node_grads)
+			release_tensor(&g1)
+			if e1 != "" { return e1 }
+		case .Add_Scalar, .Sub_Scalar:
+			if e := accumulate_grad(node.inputs[0], grad_out, node.input_shapes[0], &node_grads); e != "" { return e }
+		case .Mul_Scalar:
+			g0, err0 := op_scalar(grad_out, node.scalar, .Mul)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Div_Scalar:
+			g0, err0 := op_scalar(grad_out, node.scalar, .Div)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Pow_Scalar:
+			p_minus_1, err_p := op_scalar(node.saved[0], node.scalar - 1.0, .Add, true)
+			if err_p != "" { return err_p }
+			scaled, err_sc := op_scalar(p_minus_1, node.scalar, .Mul)
+			release_tensor(&p_minus_1)
+			if err_sc != "" { return err_sc }
+			g0, err0 := op_binary(grad_out, scaled, .Mul)
+			release_tensor(&scaled)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Neg:
+			g0, err0 := op_unary(grad_out, .Neg)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Abs:
+			in_e, _ := get_tensor(node.saved[0])
+			sign_id, serr := native_alloc_tensor(in_e.shape, in_e.dtype, false, in_e.device)
+			if serr != "" { return serr }
+			se, _ := get_tensor(sign_id)
+			ss, _ := get_storage(se.storage)
+			in_s, _ := get_storage(in_e.storage)
+			n, _ := checked_numel(in_e.shape)
+			for i in 0 ..< n {
+				v := read_elem_f64_at(in_s, in_e, i)
+				write_elem_f64_at(ss, i, 1.0 if v > 0 else (-1.0 if v < 0 else 0.0))
+			}
+			g0, err0 := op_binary(grad_out, sign_id, .Mul)
+			release_tensor(&sign_id)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Exp:
+			ex, err_ex := op_unary(node.saved[0], .Exp)
+			if err_ex != "" { return err_ex }
+			g0, err0 := op_binary(grad_out, ex, .Mul)
+			release_tensor(&ex)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Log:
+			g0, err0 := op_binary(grad_out, node.saved[0], .Div)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Sqrt:
+			sx, err_sx := op_unary(node.saved[0], .Sqrt)
+			if err_sx != "" { return err_sx }
+			two_sqrt, err_t := op_scalar(sx, 2.0, .Mul)
+			release_tensor(&sx)
+			if err_t != "" { return err_t }
+			g0, err0 := op_binary(grad_out, two_sqrt, .Div)
+			release_tensor(&two_sqrt)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Sin:
+			c, err_c := op_unary(node.saved[0], .Cos)
+			if err_c != "" { return err_c }
+			g0, err0 := op_binary(grad_out, c, .Mul)
+			release_tensor(&c)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Cos:
+			s, err_s := op_unary(node.saved[0], .Sin)
+			if err_s != "" { return err_s }
+			ns, err_ns := op_unary(s, .Neg)
+			release_tensor(&s)
+			if err_ns != "" { return err_ns }
+			g0, err0 := op_binary(grad_out, ns, .Mul)
+			release_tensor(&ns)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Sum_All:
+			ge, _ := get_tensor(grad_out)
+			ones_id, oerr := native_ones(node.input_shapes[0], ge.dtype, false, ge.device)
+			if oerr != "" { return oerr }
+			g0, err0 := op_binary(grad_out, ones_id, .Mul)
+			release_tensor(&ones_id)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Mean_All:
+			ge, _ := get_tensor(grad_out)
+			ones_id, oerr := native_ones(node.input_shapes[0], ge.dtype, false, ge.device)
+			if oerr != "" { return oerr }
+			scaled, serr := op_scalar(ones_id, node.scalar, .Div)
+			release_tensor(&ones_id)
+			if serr != "" { return serr }
+			g0, err0 := op_binary(grad_out, scaled, .Mul)
+			release_tensor(&scaled)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Sum_Dim, .Futhark_Row_Sum:
+			ge, _ := get_tensor(grad_out)
+			expanded := grad_out
+			need_release := false
+			if !node.keepdim && len(node.input_shapes[0]) > 0 {
+				new_sh := slice.clone(node.input_shapes[0])
+				new_sh[node.axis] = 1
+				rs, rerr := op_reshape(grad_out, new_sh)
+				delete(new_sh)
+				if rerr != "" { return rerr }
+				expanded = rs
+				need_release = true
+			}
+			ones_id, oerr := native_ones(node.input_shapes[0], ge.dtype, false, ge.device)
+			if oerr != "" {
+				if need_release { release_tensor(&expanded) }
+				return oerr
+			}
+			g0, err0 := op_binary(expanded, ones_id, .Mul)
+			release_tensor(&ones_id)
+			if need_release { release_tensor(&expanded) }
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Mean_Dim:
+			ge, _ := get_tensor(grad_out)
+			expanded := grad_out
+			need_release := false
+			if !node.keepdim && len(node.input_shapes[0]) > 0 {
+				new_sh := slice.clone(node.input_shapes[0])
+				new_sh[node.axis] = 1
+				rs, rerr := op_reshape(grad_out, new_sh)
+				delete(new_sh)
+				if rerr != "" { return rerr }
+				expanded = rs
+				need_release = true
+			}
+			ones_id, oerr := native_ones(node.input_shapes[0], ge.dtype, false, ge.device)
+			if oerr != "" {
+				if need_release { release_tensor(&expanded) }
+				return oerr
+			}
+			scaled, serr := op_scalar(ones_id, node.scalar, .Div)
+			release_tensor(&ones_id)
+			if serr != "" {
+				if need_release { release_tensor(&expanded) }
+				return serr
+			}
+			g0, err0 := op_binary(expanded, scaled, .Mul)
+			release_tensor(&scaled)
+			if need_release { release_tensor(&expanded) }
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Reshape:
+			g0, err0 := op_reshape(grad_out, node.input_shapes[0])
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Transpose:
+			g0, err0 := op_transpose(grad_out, node.dim0, node.dim1)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+		case .Futhark_Saxpy:
+			g0, err0 := op_scalar(grad_out, node.scalar, .Mul)
+			if err0 != "" { return err0 }
+			e0 := accumulate_grad(node.inputs[0], g0, node.input_shapes[0], &node_grads)
+			release_tensor(&g0)
+			if e0 != "" { return e0 }
+			if e1 := accumulate_grad(node.inputs[1], grad_out, node.input_shapes[1], &node_grads); e1 != "" { return e1 }
+		}
+	}
+
+	if !retain_graph {
+		release_grad_node(&t.grad_node)
+	}
+	return ""
+}
+
+@(private = "file")
+read_elem_f64_at :: proc(s: ^Storage_Entry, e: ^Tensor_Entry, flat: i64) -> f64 {
+	idx := flat
+	if len(e.shape) > 0 {
+		rem := flat
+		idx = e.offset
+		for i := len(e.shape) - 1; i >= 0; i -= 1 {
+			d := e.shape[i]
+			if d > 0 {
+				coord := rem % d
+				rem /= d
+				idx += coord * e.strides[i]
+			}
+		}
+	} else {
+		idx = e.offset
+	}
+	switch s.dtype {
+	case .F32:
+		p := cast([^]f32)raw_data(s.raw_bytes)
+		return f64(p[idx])
+	case .F64:
+		p := cast([^]f64)raw_data(s.raw_bytes)
+		return p[idx]
+	case .I64:
+		p := cast([^]i64)raw_data(s.raw_bytes)
+		return f64(p[idx])
+	case .I32:
+		p := cast([^]i32)raw_data(s.raw_bytes)
+		return f64(p[idx])
+	}
+	return 0
+}
+
+@(private = "file")
+write_elem_f64_at :: proc(s: ^Storage_Entry, idx: i64, val: f64) {
+	switch s.dtype {
+	case .F32:
+		p := cast([^]f32)raw_data(s.raw_bytes)
+		p[idx] = f32(val)
+	case .F64:
+		p := cast([^]f64)raw_data(s.raw_bytes)
+		p[idx] = val
+	case .I64:
+		p := cast([^]i64)raw_data(s.raw_bytes)
+		p[idx] = i64(val)
+	case .I32:
+		p := cast([^]i32)raw_data(s.raw_bytes)
+		p[idx] = i32(val)
+	}
+}

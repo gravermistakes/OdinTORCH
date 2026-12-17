@@ -1,31 +1,32 @@
 # OdinTORCH Architecture
 
-This document describes the verified CPU baseline. Anything marked unverified
-is not a supported path.
+This document describes the implemented Odin-owned CPU architecture. Anything
+marked unverified (such as GPU execution) is not a supported path.
 
 ## Layering
 
 ```
 Odin user code
    |
-   +-- odintorch:torch   (Tensor handles, math, autograd, explicit destroy)
-   |       |
-   |       +-- foreign ABI: bridge/include/odintorch.h
-   |               |
-   |               +-- libodintorch.so (bridge/src/odintorch.cpp)
-   |                       |
-   |                       +-- torch::Tensor / ATen functions / LibTorch autograd
+   +-- odintorch:core    (Tensor_Id/Storage_Id, generation-checked ownership,
+   |                      semantic validation, Native_CPU provider,
+   |                      Odin-owned reverse-mode differentiation)
    |
-   +-- odintorch:futhark (Context, Futhark array bindings, tensor adapters)
-           |
-           +-- libodintorch_kernels.so (generated from kernels/vector_ops.fut)
-           +-- odintorch:torch (copies tensors to/from slices)
+   +-- odintorch:torch   (Public API, Provider switching: LibTorch / Native_CPU)
+   |       |
+   |       +-- foreign ABI: bridge/include/odintorch.h -> libodintorch.so
+   |
+   +-- odintorch:futhark (Context, Futhark c/multicore kernels, subprocess
+                          containment, Odin-tracked Native_CPU adapters)
 ```
 
-The Odin packages never include C++ headers and never call mangled C++
-symbols. The tensor interface uses `bridge/include/odintorch.h` (ABI version 1).
-The Futhark package binds the separate C interface generated from the kernels.
-Only the bridge depends on the LibTorch C++ ABI.
+Odin owns public tensor identity, shape/rank/stride/dtype/device validation,
+generation-checked lifetime management, provider selection, and the Odin-owned
+differentiation graph (`core/core.odin`, `core/native_provider.odin`,
+`core/autograd.odin`). LibTorch and Futhark are acceleration providers behind
+explicit boundaries. Verification orchestration and mathematical assertions live
+in Perl (`tests/run.pl`), with Python (`tests/python/emit_oracle.py`) restricted
+to PyTorch behavioral oracle serialization.
 
 ## Why a bridge exists
 
