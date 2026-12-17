@@ -34,3 +34,7 @@ set_target_properties(odintorch_c_smoke PROPERTIES
 
 enable_testing()
 add_test(NAME c_abi_smoke COMMAND odintorch_c_smoke)
+
+add_executable(odintorch_finite_comparison bridge/tests/finite_comparison.c)
+target_link_libraries(odintorch_finite_comparison PRIVATE odintorch m)
+add_test(NAME c_finite_comparison COMMAND odintorch_finite_comparison)

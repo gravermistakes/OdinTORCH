@@ -1,96 +1,64 @@
 # OdinTORCH
 
-Odin-native scientific computing over LibTorch, ATen, LibTorch autograd and
-Futhark-generated kernels. OdinTORCH is a general-purpose tensor library first,
-not a layer-based neural-network framework. It keeps Odin's explicit memory
-ownership and C interoperability.
+OdinTORCH is a CPU tensor library for scientific computing in Odin. It uses
+LibTorch and ATen for tensor operations and reverse-mode differentiation,
+and Futhark for four F32 kernels. Tensor handles and data copies have explicit
+owners.
 
-For the joy of computation.
+## CPU baseline
 
-## Status (2026-12-15)
-
-This repository contains a **CPU-only baseline**. It is real, tested, and
-deliberately small.
-
-| Area | State |
+| Area | Available operations |
 | --- | --- |
-| LibTorch C ABI investigation | Measured on LibTorch 2.7.1+cpu; see `ARCHITECTURE.md` |
-| C++ bridge and C ABI | Working; pure C smoke test passes |
-| Tensor creation, metadata, copies, destruction | Working for F32, F64, I64, I32 |
-| Tensor manipulation and mathematics | Reshape, transpose, contiguous, dtype/device conversion, elementwise ops, matmul, sums, mean, unary math |
-| LibTorch autograd | Working for scalar `backward`, vector-Jacobian `backward_with_grad`, leaf grads, accumulation, `zero_grad` |
-| CPU execution | Working and tested |
-| ROCm/HIP execution | **Not established and not tested.** No AMD GPU or ROCm build was available. GPU device requests fail with a clear error. |
-| CUDA execution | **Not established and not tested.** |
-| Futhark integration | Futhark 0.30.1 C backend, two 1-D F32 kernels, explicit-copy tensor adapters, tested |
-| GPU memory sharing and synchronization | **Not started.** No zero-copy interoperability is claimed. |
-| Numerical validation | 21 cases compared with PyTorch 2.7.1+cpu; all matched within tolerance (observed max absolute error 0.0) |
+| Tensors | F32, F64, I64 and I32 creation, metadata, typed copies and scalar access |
+| Layout and indexing | Clone, detach, reshape, transpose, contiguous layout, dtype conversion, slicing and index selection |
+| Math | Tensor and scalar arithmetic, matrix multiplication, unary functions, sums, means, global min/max and per-dimension argmax |
+| Autograd | Backward passes with implicit or explicit gradients, graph retention, leaf and retained non-leaf gradients, accumulation, zeroing, clearing and a no-grad guard |
+| Futhark | Vector addition, SAXPY, row sums and matrix multiplication via the sequential `c` or parallel `multicore` backend |
+| Error handling | Panicking wrappers and eight recoverable [`try_*` operations](ARCHITECTURE.md#error-model) |
 
-Do not treat an untested backend as supported. See `ROADMAP.md` and
-`DEVELOPMENT_LOG.md` for the exact verification boundary.
-
-## Layout
-
-```
-bridge/include/odintorch.h   Public C ABI (opaque handles, no C++ types)
-bridge/src/odintorch.cpp     C++ bridge over LibTorch/ATen and its exception boundary
-bridge/tests/smoke.c         Pure C consumer smoke test
-torch/                       Odin package `torch`: native API and C declarations
-futhark/                     Odin package `futhark`: generated kernel bindings and tensor adapters
-kernels/vector_ops.fut       Futhark kernels (vector_add, saxpy)
-tests/odin/main.odin         Semantic, autograd, Futhark and numerical tests
-tests/python/check_reference.py  PyTorch reference comparison
-scripts/build.sh             Build bridge, Futhark library and Odin test binary
-scripts/test.sh              Build and run every check
-```
-
-## Prerequisites
-
-The tested toolchain is:
-
-- Linux x86_64 (Ubuntu 24.04 in the recorded run)
-- LibTorch **2.7.1+cpu**, cxx11 ABI
-  (`libtorch-cxx11-abi-shared-with-deps-2.7.1+cpu.zip`)
-- PyTorch **2.7.1+cpu** in the Python environment used for reference checks
-- Odin **dev-2026-12** (`nightly:709b1cf`)
-- Futhark **0.30.1**
-- A C++17 compiler (GCC 13.3 in the recorded run), CMake, Ninja or Make
-- `clang` on `PATH` for Odin's linker/assembler step on Linux
-- `cc` for compiling the generated Futhark C code
-
-The bridge is tied to the LibTorch version and C++ ABI used to build it.
-Rebuild the bridge when you change LibTorch.
-
-Set `LIBTORCH_ROOT` to the extracted LibTorch directory (the one containing
-`lib/libtorch.so` and `include/`).
+Only CPU device index 0 is available. The bridge rejects CUDA and ROCm
+requests. Futhark adapters copy data and produce tensors outside the LibTorch
+autograd graph. The [autograd notes](ARCHITECTURE.md#autograd) cover the
+verified second derivative of a scalar cubic and how to release gradient
+references after using `create_graph`.
 
 ## Build and test
 
+The verified Linux x86-64 toolchain uses Odin dev-2026-12
+(`nightly:709b1cf`), Futhark 0.30.1, LibTorch 2.7.1+cpu with the C++11 ABI
+and Python 3.12 with PyTorch 2.7.1+cpu. Install a C compiler, a C++17 compiler,
+CMake 3.20 or newer, Make or Ninja, and Clang on `PATH` for Odin linking.
+
+Run from the repository root with the Python environment active. The CPU
+PyTorch wheel includes the headers, libraries and CMake configuration for
+LibTorch. Alternatively, set `LIBTORCH_ROOT` to the root of the matching
+standalone LibTorch distribution.
+
 ```bash
-export LIBTORCH_ROOT=/path/to/libtorch
-export ODIN=/path/to/odin
-export FUTHARK=/path/to/futhark
-export CMAKE=/path/to/cmake
-export PYTHON=/path/to/python-with-torch
+export PYTHON="$(command -v python3)"
+export LIBTORCH_ROOT="$("$PYTHON" -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')"
 
 ./scripts/test.sh
+ctest --test-dir build/cmake --output-on-failure
+FUTHARK_BACKEND=multicore ./scripts/test.sh
 ```
 
-`scripts/test.sh` performs four checks in order:
+`./scripts/build.sh` builds the bridge, C smoke executable, generated Futhark
+library and Odin test binary in `build/`. Override tool paths with `ODIN`,
+`FUTHARK`, `CMAKE` and `CC` as needed. Reconfigure with a fresh CMake build
+directory when changing LibTorch to avoid cached paths.
 
-1. Build the C++ bridge and the C ABI smoke executable with CMake.
-2. Generate and compile `libodintorch_kernels.so` from `kernels/vector_ops.fut`.
-3. Build and run the Odin tests.
-4. Compare the Odin test's `RESULT` records with PyTorch reference values.
+Each `scripts/test.sh` run builds the selected backend, runs the C smoke test and Odin
+suite, then checks 38 numerical cases against PyTorch. Both backends use the
+same output paths, so run them sequentially. CTest runs the C smoke test
+and an independent finite comparison test. Run `tests/contracts/run.sh all`
+after each build to check the original smoke comparator, C ABI and Odin
+controls. The original comparator still misses NaN mismatches. See the
+[development log](DEVELOPMENT_LOG.md) for results and toolchain details.
 
-To build without running tests, use `./scripts/build.sh`. Build products go to
-`build/` and are ignored by git. Set `FUTHARK_BACKEND=multicore` to compile the
-Futhark kernels with Futhark's multi-threaded CPU `multicore` backend instead of
-the sequential `c` backend.
+## Example
 
-## Small example
-
-Place `example.odin` in a package of your choice:
+Save this as `example.odin` in the repository root after building.
 
 ```odin
 package main
@@ -99,58 +67,54 @@ import "core:fmt"
 import "odintorch:torch"
 
 main :: proc() {
-    x := torch.from_slice_f64([]f64{1, 2, 3, 4}, []i64{2, 2}, .F64, true)
+    x := torch.from_slice_f64([]f64{1, 2, 3, 4}, []i64{2, 2}, requires_grad = true)
+    defer torch.destroy(&x)
     sq := torch.mul(x, x)
+    defer torch.destroy(&sq)
     loss := torch.sum_all(sq)
+    defer torch.destroy(&loss)
     torch.backward(loss)
 
     grad, ok := torch.grad(x)
     if !ok {
         panic("x received no gradient")
     }
+    defer torch.destroy(&grad)
     values := torch.to_f64_slice(grad)
     defer delete(values)
     fmt.println("loss:", torch.item_f64(loss))
     fmt.println("gradient:", values)
-
-    torch.destroy(&grad)
-    torch.destroy(&loss)
-    torch.destroy(&sq)
-    torch.destroy(&x)
 }
 ```
 
-Build it against the local collection and build tree (replace paths):
-
 ```bash
-odin build example.odin \
-  -collection:odintorch=/path/to/OdinTorch \
-  -extra-linker-flags:"-L/path/to/OdinTorch/build/lib -Wl,-rpath,/path/to/OdinTorch/build/lib -Wl,-rpath,$LIBTORCH_ROOT/lib"
+"${ODIN:-odin}" run example.odin -file \
+  -collection:odintorch="$PWD" \
+  -extra-linker-flags:"-L$PWD/build/lib -Wl,-rpath,$PWD/build/lib -Wl,-rpath,$LIBTORCH_ROOT/lib"
 ```
 
-The `defer delete(values)` frees the Odin slice returned by `to_f64_slice`.
-Every `Tensor` handle is released explicitly by `torch.destroy(&t)`;
-double-destroy is safe because `destroy` clears the handle.
+The sum of squares is 30 and the gradient in row-major order is
+`[2, 4, 6, 8]`.
 
-## Verification rules
+## Ownership
 
-- Do not claim zero-copy data exchange. Tensor/slice and Futhark boundaries copy
-  explicitly.
-- Do not claim complete LibTorch/ATen API coverage. This is a measured subset.
-- Do not claim ROCm or CUDA support until a test on real hardware passes and is
-  recorded in `DEVELOPMENT_LOG.md`.
-- Do not add layer, token, transformer or activation abstractions by default.
-  OdinTORCH is general scientific computing. CORV-US is a separate downstream
-  project and does not define this library's abstractions.
+| Result | How to release it |
+| --- | --- |
+| Each returned tensor, including a successful `grad` | `torch.destroy(&t)` |
+| `torch.shape`, typed slice copies and Futhark slice results | `delete(values)` with the allocating Odin allocator |
+| Nonempty `try_*` error string | `delete(err)` with the allocating Odin allocator |
+| `futhark.create_context()` | `futhark.destroy_context(&ctx)` |
 
-## Documentation
+Assigning a tensor or context copies its handle. Destroying one alias leaves
+the others dangling. Repeated destruction is safe only on the cleared
+variable. Use `torch.clone` for independent tensor storage. Odin slices and
+owned error strings use `context.allocator`. Keep that allocator alive until
+you release them. The native libraries manage their own storage.
 
-- `AGENTS.md` — working rules and current state for coding sessions
-- `ARCHITECTURE.md` — layers, ABI, ownership, autograd and Futhark data flow
-- `ROADMAP.md` — completed baseline and next steps
-- `DECISIONS.md` — architectural decision records
-- `DEVELOPMENT_LOG.md` — environment, experiments, failures and test results
+## Further reading
 
-## License
-
-Mozilla Public License 2.0. See `LICENSE`.
+- [Architecture and API](ARCHITECTURE.md)
+- [Decisions](DECISIONS.md)
+- [Roadmap](ROADMAP.md)
+- [Contributor guidance](AGENTS.md)
+- [Mozilla Public License 2.0](LICENSE)

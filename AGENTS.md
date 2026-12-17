@@ -27,56 +27,35 @@ Rules:
    cognitive architecture on OdinTORCH.
 5. Prefer small, verified increments over broad untested bindings.
 
-## Verified state (2026-12-15)
+## Verified state (2026-12-17)
 
-Tested environment: Ubuntu 24.04 x86_64, 2 vCPU, no GPU. Toolchain:
-LibTorch 2.7.1+cpu (cxx11 ABI), PyTorch 2.7.1+cpu, Odin dev-2026-12
-(`nightly:709b1cf`), Futhark 0.30.1, GCC 13.3.0, Clang 18.1.3 for Odin
-linking, CMake 4.5.1.
+The CPU baseline runs on Linux x86-64 with LibTorch and PyTorch 2.7.1+cpu
+(C++11 ABI), Odin dev-2026-12 (`nightly:709b1cf`), Futhark 0.30.1 and CMake
+4.5.1. See `DEVELOPMENT_LOG.md` for compiler versions and previous runs.
 
-Working and tested:
-
-- `bridge/`: `libodintorch.so` with opaque handles and a C ABI over LibTorch.
-  Pure C consumer smoke test passes.
-- `torch/` (Odin package `torch`): creation (`zeros`, `ones`, `full`, `eye`,
-  `arange`, `from_slice_f32/f64/i64`), metadata, typed copies, clone/detach,
-  reshape/transpose/contiguous, dtype/device conversion, elementwise math,
-  matmul, reductions, unary math, autograd, explicit `destroy`.
-- Autograd: leaf `requires_grad`, scalar `backward`, vector-Jacobian
-  `backward_with_grad`, leaf `grad`, gradient accumulation, `zero_grad`.
-- `futhark/` + `kernels/vector_ops.fut`: Futhark C-backend library generated
-  at build time; 1-D F32 `vector_add` and `saxpy`; explicit-copy tensor
-  adapters.
-- Tests: 21 numerical cases compared with PyTorch 2.7.1+cpu. All passed;
-  observed max float absolute error was 0.0. Semantic tests cover shapes,
-  errors in the C smoke test, leaf grad behavior and Futhark values.
-
-Not established / unverified:
-
-- ROCm/HIP and CUDA execution. GPU device requests return a clear error in this
-  CPU-only bridge. `Device_Kind.ROCM` exists for API stability, not as a
-  working backend.
-- GPU memory sharing, streams and synchronization.
-- Zero-copy exchange of any kind. Tensor/slice and Futhark paths copy.
-- Full ATen coverage; only the operations listed in `odintorch.h` exist.
-- Non-leaf `.grad()` (not exposed), higher-order gradients, forward-mode AD,
-  `retain_graph`, optimizers, indexing/slicing, broadcasting-specific helpers.
-- Futhark 2-D/multi-dimensional arrays or GPU backends (only 1-D F32 kernels on
-  the C backend are integrated).
+- The C ABI smoke test, Odin suite and all 38 PyTorch comparisons passed
+  with both Futhark CPU backends. The latest observed maximum float
+  absolute error was 0.0.
+- `ARCHITECTURE.md` covers the tensor operations, four F32 Futhark kernels,
+  explicit-copy adapters, reverse-mode autograd and eight `try_*` wrappers.
+- The native contracts verify a second derivative of a scalar cubic with
+  `create_graph` and `clear_grad`. Broader higher-order differentiation,
+  forward-mode AD, GPU execution and cross-runtime sharing remain unverified.
 
 ## Repository map
 
 ```
 CMakeLists.txt              C++ bridge + C smoke target
 bridge/include/odintorch.h  C ABI (ABI version 1); source of truth for native API
-bridge/src/odintorch.cpp    C++ bridge; every entry catches C++ exceptions
+bridge/src/odintorch.cpp    C++ bridge and exception translation
 bridge/tests/smoke.c        Pure C smoke test and error-path test
 torch/c.odin                Raw foreign declarations for the C ABI
 torch/torch.odin            Odin package API (opaque Tensor, explicit destroy)
-futhark/futhark.odin        Raw Futhark bindings + 1-D tensor adapters
-kernels/vector_ops.fut      Futhark source (vector_add, saxpy)
+futhark/futhark.odin        Raw Futhark bindings + 1-D and 2-D adapters
+kernels/vector_ops.fut      F32 vector and matrix kernels
 tests/odin/main.odin        Semantic, autograd, Futhark and RESULT emission
 tests/python/check_reference.py  Independent PyTorch reference comparison
+tests/contracts/run.sh      Comparator, native and Odin contracts
 scripts/build.sh            CMake + Futhark generation + Odin test build
 scripts/test.sh             build + C smoke + Odin tests + PyTorch checker
 ```
@@ -86,7 +65,8 @@ and headers are not committed; `scripts/build.sh` regenerates them.
 
 ## Build and checks
 
-Required environment for scripts:
+Example tool paths for the scripts. Only `LIBTORCH_ROOT` is required if
+the other tools are on `PATH` and `python3` has PyTorch installed.
 
 ```bash
 export LIBTORCH_ROOT=/path/to/libtorch
@@ -96,6 +76,7 @@ export CMAKE=/path/to/cmake
 export CC=cc
 export PYTHON=/path/to/python-with-torch   # for scripts/test.sh
 ./scripts/test.sh
+FUTHARK_BACKEND=multicore ./scripts/test.sh
 ```
 
 - `odin` must be able to find `clang` on `PATH` on Linux.
@@ -109,6 +90,7 @@ export PYTHON=/path/to/python-with-torch   # for scripts/test.sh
 Checks to run after changes:
 
 - C ABI change: run `scripts/test.sh` (it rebuilds and runs the C smoke test).
+- Run `tests/contracts/run.sh all` against each freshly built backend.
 - Numerical op change: add or update a case in both `tests/odin/main.odin` and
   `tests/python/check_reference.py`; keep shapes, dtype and values in sync.
 - UI/browser checks do not apply; this is a native library and CLI test suite.
@@ -138,28 +120,28 @@ network usually has it.
   The existing AOTInductor `aoti_torch_*` shim is a stable C ABI for certain
   ATen ops aimed at compiled models, not a general autograd API. See ADR-001.
   Do not bind directly to mangled `_ZN2at` symbols from Odin.
-- **Opaque handle**: in Odin, `Tensor` is `{ handle: ^OT_Tensor }`. The zero
-  value is invalid. `destroy` sets `handle = nil`; double destroy is safe.
-- **Error convention**: C returns NULL/false/-1 on error and sets a
-  thread-local message. Native functions clear the error on entry.
-  `ot_tensor_grad` returns NULL with an empty error when no gradient exists;
-  check `ot_last_error()` or `has_grad` if the distinction matters.
-- **Odin error policy**: current wrappers `panic` with the native message.
-  This is intentional for the baseline. If adding a recoverable API, keep the
-  existing wrappers as thin adapters and test both paths.
-- **Copy semantics**: `from_slice_*` clones caller data; `to_*_slice` copies
-  through `.cpu().contiguous()`; Futhark adapters copy both ways. There is no
-  zero-copy path. Do not describe internal shared storage of views as
-  zero-copy interoperability.
-- **Autograd**: use `t.value.backward()` on the C++ tensor; leaf `.grad()` only.
-  Non-leaf `.grad()` is suppressed to avoid LibTorch's warning. `zero_grad`
-  zeroes an existing gradient buffer and is a no-op before a gradient exists.
+- **Ownership** — Destroy each returned handle once. Repeated destruction
+  only works on the cleared variable. Assignment aliases a handle. Use
+  `clone` for independent tensor storage. Release `shape`, typed copies,
+  Futhark result slices and nonempty `try_*` errors with the same Odin
+  allocator used to create them.
+- **Errors** — Fallible calls clear the thread-local diagnostic on entry.
+  `ot_tensor_free` preserves it. Default wrappers panic. Recoverable
+  `try_*` wrappers return an owned error string or `""` on success.
+- **Copies** — All four `from_slice_*` variants copy caller data. Typed
+  downloads copy contiguous CPU values. Futhark adapters copy both ways.
+- **Autograd** — Leaves and non-leaves marked with `retain_grad` can
+  accumulate gradients. Missing gradients return NULL without an error.
+  `zero_grad` zeroes an existing buffer in place. `clear_grad` drops the
+  reference and breaks gradient cycles after `create_graph`. Restore
+  no-grad guards on the same thread.
 - **Futhark 0.30.1 lifetime**: the generated `futhark_context_new` marks the
   config `in_use`; freeing the config before `futhark_context_free` aborts with
   `Assertion '!cfg->in_use' failed`. `futhark.Context` therefore owns both
   handles and frees context first, then config.
-- **Futhark C signatures**: `futhark_entry_*` return `int` status (0 success),
-  take an opaque context and arrays, and produce `out` unless allocation fails.
+- **Futhark C signatures**: `futhark_entry_*` take a context, output pointer,
+  dimensions and arrays and return an `int` status (0 for success).
+  Check status and output pointers.
   Always call `futhark_context_sync` before reading outputs, even though the C
   backend is synchronous today.
 - **Odin keywords**: `cast` is a keyword; do not use it as a variable name.

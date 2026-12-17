@@ -1,6 +1,6 @@
 // Odin bindings for the Futhark-generated kernel library in kernels/.
 //
-// The kernels are compiled with the Futhark C backend into a shared library.
+// The kernels are compiled with the Futhark c or multicore backend into a shared library.
 // Data crosses the boundary by explicit copies: Odin/Futhark arrays and
 // LibTorch tensors do not share memory here. Results are not differentiable
 // through LibTorch autograd unless a gradient kernel is added and wired in.
@@ -111,9 +111,33 @@ new_f32_array :: proc(ctx: ^Futhark_Context_Handle, data: []f32) -> ^Futhark_Arr
 }
 
 @(private = "file")
+matrix_count :: proc(rows, cols: i64) -> int {
+	if rows < 0 || cols < 0 {
+		panic("Futhark: matrix dimensions must be non-negative")
+	}
+	// Check the byte size before multiplying, including for a zero inner
+	// dimension with a potentially large non-empty matmul result.
+	if cols != 0 && rows > i64(max(int) / size_of(f32)) / cols {
+		panic("Futhark: matrix byte size overflows int")
+	}
+	return int(rows * cols)
+}
+
+// Slice callers own the result. Tensor adapters delete it after copying.
+// Keep zero initialization for row sums and products over empty dimensions.
+@(private = "file")
+make_result :: proc(count: int) -> []f32 {
+	result, err := make([]f32, count, context.allocator)
+	if err != nil || len(result) != count {
+		panic("Futhark: failed to allocate the result slice")
+	}
+	return result
+}
+
+@(private = "file")
 run_vector_add :: proc(ctx: ^Futhark_Context_Handle, a, b: []f32) -> []f32 {
 	n := len(a)
-	result := make([]f32, n)
+	result := make_result(n)
 	if n == 0 {
 		return result
 	}
@@ -150,7 +174,7 @@ saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> []f32 {
 		panic("Futhark saxpy: input lengths differ")
 	}
 	n := len(x)
-	result := make([]f32, n)
+	result := make_result(n)
 	if n == 0 {
 		return result
 	}
@@ -229,13 +253,10 @@ new_f32_2d_array :: proc(ctx: ^Futhark_Context_Handle, data: []f32, rows, cols: 
 
 // row_sum_2d sums each row of a row-major (m x n) F32 slice.
 row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> []f32 {
-	if m < 0 || n < 0 {
-		panic("Futhark row_sum_2d: dimensions must be non-negative")
-	}
-	if i64(len(data)) != m * n {
+	if len(data) != matrix_count(m, n) {
 		panic("Futhark row_sum_2d: data length does not match m * n")
 	}
-	result := make([]f32, int(m))
+	result := make_result(matrix_count(m, 1))
 	if m == 0 || n == 0 {
 		return result
 	}
@@ -257,13 +278,10 @@ row_sum_2d :: proc(ctx: ^Context, data: []f32, m, n: i64) -> []f32 {
 
 // matmul_2d multiplies row-major (m x k) and (k x n) F32 slices.
 matmul_2d :: proc(ctx: ^Context, a, b: []f32, m, k, n: i64) -> []f32 {
-	if m < 0 || k < 0 || n < 0 {
-		panic("Futhark matmul_2d: dimensions must be non-negative")
-	}
-	if i64(len(a)) != m * k || i64(len(b)) != k * n {
+	if len(a) != matrix_count(m, k) || len(b) != matrix_count(k, n) {
 		panic("Futhark matmul_2d: input lengths do not match dimensions")
 	}
-	result := make([]f32, int(m * n))
+	result := make_result(matrix_count(m, n))
 	if m == 0 || k == 0 || n == 0 {
 		return result
 	}

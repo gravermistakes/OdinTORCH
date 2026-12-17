@@ -3,13 +3,13 @@
 #include <torch/torch.h>
 #include <torch/version.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 struct ot_tensor {
   torch::Tensor value;
@@ -20,8 +20,17 @@ struct ot_tensor {
 namespace {
 
 thread_local std::string g_last_error;
+thread_local bool g_error_copy_failed = false;
 
-void set_error(const std::string &message) { g_last_error = message; }
+// An allocation failure while recording an exception must stay inside the ABI.
+void set_error(const char *message) noexcept {
+  try {
+    g_last_error = message;
+    g_error_copy_failed = false;
+  } catch (...) {
+    g_error_copy_failed = true;
+  }
+}
 
 const torch::Tensor &value_of(const ot_tensor *t) {
   if (t == nullptr) {
@@ -141,17 +150,14 @@ torch::Tensor finish_creation(torch::Tensor value, bool requires_grad) {
   return value;
 }
 
-std::vector<int64_t> read_shape(const int64_t *shape, size_t rank,
-                                bool allow_infer) {
-  // LibTorch's maximum tensor rank is 64.
+// Borrow the caller's dimensions only for the duration of the C call.
+at::IntArrayRef read_shape(const int64_t *shape, size_t rank, bool allow_infer) {
   if (rank > 64) {
-    throw std::invalid_argument("tensor rank exceeds LibTorch's limit of 64");
+    throw std::invalid_argument("tensor rank exceeds the bridge limit of 64");
   }
   if (rank > 0 && shape == nullptr) {
     throw std::invalid_argument("shape pointer is null for a non-zero rank");
   }
-  std::vector<int64_t> dims;
-  dims.reserve(rank);
   for (size_t i = 0; i < rank; ++i) {
     const int64_t dim = shape[i];
     if (dim < 0 && !(allow_infer && dim == -1)) {
@@ -162,21 +168,15 @@ std::vector<int64_t> read_shape(const int64_t *shape, size_t rank,
       throw std::invalid_argument(
           "shape contains a negative dimension in a creation call");
     }
-    dims.push_back(dim);
   }
-  return dims;
+  return {shape, rank};
 }
 
-int64_t numel_from_dims(const std::vector<int64_t> &dims) {
+// Only creation shapes (validated without -1) have a known element count.
+int64_t numel_from_dims(at::IntArrayRef dims) {
   int64_t count = 1;
   for (int64_t dim : dims) {
-    if (dim < 0) {
-      throw std::invalid_argument(
-          "cannot compute the element count of a shape with a negative "
-          "dimension");
-    }
-    if (dim != 0 &&
-        count > std::numeric_limits<int64_t>::max() / dim) {
+    if (dim != 0 && count > std::numeric_limits<int64_t>::max() / dim) {
       throw std::invalid_argument("tensor element count overflows int64");
     }
     count *= dim;
@@ -203,7 +203,7 @@ ot_tensor *tensor_from_typed_data(const T *data, const int64_t *shape,
                                   size_t rank, int32_t dtype,
                                   int32_t device_kind, int32_t device_index,
                                   bool requires_grad, torch::ScalarType source) {
-  const std::vector<int64_t> dims = read_shape(shape, rank, false);
+  const auto dims = read_shape(shape, rank, false);
   const int64_t count = numel_from_dims(dims);
   const auto options = make_options(dtype, device_kind, device_index);
   if (count == 0) {
@@ -262,10 +262,16 @@ uint32_t ot_abi_version(void) { return ODINTORCH_ABI_VERSION; }
 const char *ot_libtorch_version(void) { return TORCH_VERSION; }
 
 const char *ot_last_error(void) {
+  if (g_error_copy_failed) {
+    return "OdinTORCH could not allocate the native error message";
+  }
   return g_last_error.empty() ? nullptr : g_last_error.c_str();
 }
 
-void ot_clear_error(void) { g_last_error.clear(); }
+void ot_clear_error(void) {
+  g_last_error.clear();
+  g_error_copy_failed = false;
+}
 
 bool ot_device_available(int32_t kind) {
   OT_BEGIN
@@ -301,11 +307,10 @@ ot_tensor *ot_tensor_zeros(const int64_t *shape, size_t rank, int32_t dtype,
                            int32_t device_kind, int32_t device_index,
                            bool requires_grad) {
   OT_BEGIN
-  const std::vector<int64_t> dims = read_shape(shape, rank, false);
+  const auto dims = read_shape(shape, rank, false);
   (void)numel_from_dims(dims);
   auto options = make_options(dtype, device_kind, device_index);
-  return wrap(
-      finish_creation(torch::zeros(dims, options), requires_grad));
+  return wrap(finish_creation(torch::zeros(dims, options), requires_grad));
   OT_END(nullptr)
 }
 
@@ -313,7 +318,7 @@ ot_tensor *ot_tensor_ones(const int64_t *shape, size_t rank, int32_t dtype,
                           int32_t device_kind, int32_t device_index,
                           bool requires_grad) {
   OT_BEGIN
-  const std::vector<int64_t> dims = read_shape(shape, rank, false);
+  const auto dims = read_shape(shape, rank, false);
   (void)numel_from_dims(dims);
   auto options = make_options(dtype, device_kind, device_index);
   return wrap(finish_creation(torch::ones(dims, options), requires_grad));
@@ -324,7 +329,7 @@ ot_tensor *ot_tensor_full(const int64_t *shape, size_t rank, double value,
                           int32_t dtype, int32_t device_kind,
                           int32_t device_index, bool requires_grad) {
   OT_BEGIN
-  const std::vector<int64_t> dims = read_shape(shape, rank, false);
+  const auto dims = read_shape(shape, rank, false);
   (void)numel_from_dims(dims);
   auto options = make_options(dtype, device_kind, device_index);
   return wrap(finish_creation(
@@ -500,9 +505,15 @@ bool ot_tensor_item_i64(const ot_tensor *t, int64_t *out) {
     *out = static_cast<int64_t>(value.item<int32_t>());
     break;
   case torch::kFloat32:
-  case torch::kFloat64:
-    *out = static_cast<int64_t>(value.item<double>());
+  case torch::kFloat64: {
+    const double number = value.item<double>();
+    // INT64_MAX rounds up to 2^63 as a double. Use an exclusive upper bound.
+    if (!std::isfinite(number) || number < -0x1p63 || number >= 0x1p63) {
+      throw std::out_of_range("item_i64 requires a finite value in int64 range");
+    }
+    *out = static_cast<int64_t>(number);
     break;
+  }
   default:
     (void)dtype_id(value.scalar_type());
     break;
@@ -565,7 +576,7 @@ ot_tensor *ot_tensor_detach(const ot_tensor *t) {
 ot_tensor *ot_tensor_reshape(const ot_tensor *t, const int64_t *shape,
                              size_t rank) {
   OT_BEGIN
-  const std::vector<int64_t> dims = read_shape(shape, rank, true);
+  const auto dims = read_shape(shape, rank, true);
   return wrap(value_of(t).reshape(dims));
   OT_END(nullptr)
 }
@@ -782,7 +793,12 @@ bool ot_set_grad_enabled(bool enabled) {
 
 bool ot_tensor_set_requires_grad(ot_tensor *t, bool requires_grad) {
   OT_BEGIN
-  mutable_value_of(t).set_requires_grad(requires_grad);
+  auto &value = mutable_value_of(t);
+  if (!requires_grad && !value.is_leaf()) {
+    throw std::invalid_argument(
+        "cannot disable gradients on a non-leaf tensor; use detach instead");
+  }
+  value.set_requires_grad(requires_grad);
   return true;
   OT_END(false)
 }
@@ -800,6 +816,10 @@ bool ot_tensor_backward_ex(ot_tensor *t, const ot_tensor *gradient,
   auto &value = mutable_value_of(t);
   const torch::Tensor grad_tensor =
       gradient == nullptr ? torch::Tensor() : value_of(gradient);
+  // Reject broadcastable seeds before autograd can accumulate or free the graph.
+  if (grad_tensor.defined() && grad_tensor.sizes() != value.sizes()) {
+    throw std::invalid_argument("backward gradient shape must match output shape");
+  }
   value.backward(grad_tensor, retain_graph, create_graph);
   return true;
   OT_END(false)
@@ -815,6 +835,15 @@ bool ot_tensor_zero_grad(ot_tensor *t) {
   if (grad.defined()) {
     grad.zero_();
   }
+  return true;
+  OT_END(false)
+}
+
+bool ot_tensor_clear_grad(ot_tensor *t) {
+  OT_BEGIN
+  // Drop only this reference. Handles returned by ot_tensor_grad still own
+  // their tensors and can be used for a subsequent backward pass.
+  mutable_value_of(t).mutable_grad().reset();
   return true;
   OT_END(false)
 }

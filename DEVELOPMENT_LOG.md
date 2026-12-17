@@ -4,6 +4,93 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Independent finite comparison and open smoke failure
+
+Added `bridge/tests/finite_comparison.c` as a separate CTest. It copies F64
+values through the bridge and checks exact, within-tolerance and boundary
+matches. It rejects a finite mismatch, NaN and both signed infinities.
+In a temporary copy, using the original smoke comparison caused the new
+test to fail at the NaN input (index 4).
+
+Results on the default CPU build:
+
+- `./scripts/test.sh` passed the C smoke test, Odin suite and all 38 exact
+  PyTorch comparisons.
+- `ctest --test-dir build/cmake --output-on-failure` passed both
+  `c_abi_smoke` and `c_finite_comparison`.
+- **Open failure** — `tests/contracts/run.sh all` exited 1 with 17 passes,
+  one failure (`smoke_comparator`) and zero errors. The oracle expected two
+  deliberate rejections and counted one. In `bridge/tests/smoke.c`,
+  `fabs(actual - expected) > tolerance` is false for NaN, so the helper
+  misses the second mismatch. The original tests and runners retain their
+  pre-change checksums.
+
+## 2026-12-17 — Scalar conversion and autograd contracts
+
+The supplied contract suite initially reported 9 passes and 9 failures per
+CPU backend. The bridge now checks finite values and the signed 64-bit
+conversion range before casting. It rejects mismatched gradient shapes
+before backward and rejects disabling gradients on a non-leaf. The new
+`ot_tensor_clear_grad` and Odin `clear_grad` release the stored reference
+without invalidating separately owned derivative handles.
+
+- Ran `./scripts/test.sh` and `FUTHARK_BACKEND=multicore ./scripts/test.sh`,
+  each followed by `tests/contracts/run.sh all`. Both baseline suites passed
+  with 38 exact reference comparisons. All 16 native contracts and the
+  Odin controls passed on both builds.
+- Both contract runs exited 1 with 17 passes, one failure and no runtime
+  errors. The standalone `smoke_comparator` includes the private helper
+  from `bridge/tests/smoke.c`. Its comparison accepts NaN. In a temporary
+  copy, rejecting any difference that fails the within-tolerance check
+  passed both the comparator oracle and C smoke test. All repository tests
+  and runners retained their original checksums.
+- The C smoke test and all 16 native contracts passed with the bridge and
+  C callers compiled using GCC `-fsanitize=address,leak,float-cast-overflow`
+  and leak detection enabled. A temporary Odin caller also verified the
+  first and second derivatives of x³ at x = 3 (27 and 18) with LeakSanitizer
+  preloaded. LibTorch emitted its standard `create_graph` cycle warning.
+  The checks cleared gradient references and reported no leaks.
+
+## 2026-12-17 — CPU baseline cleanup and ownership checks
+
+The pre-change default run passed 38 PyTorch cases. Earlier entries describe
+the suite as it existed on each date.
+
+- Consolidated input validation and typed copies in Odin. Checked allocator
+  results for tensor data, shapes, recoverable errors and Futhark outputs.
+  Matrix operations now check byte sizes before multiplying dimensions.
+- The bridge borrows shape dimensions during each call and uses a static
+  diagnostic if it cannot store an exception message. ABI version 1 and
+  the public Odin signatures are unchanged.
+- Updated the documentation for both CPU backends, allocation and release,
+  retained gradients, recoverable errors and the current operation set.
+
+Validated on Debian 13 x86-64 with GCC 14.2, Clang 19.1.7, CMake 4.5.1,
+Odin dev-2026-12 (`nightly:709b1cf`), Futhark 0.30.1, Python 3.12 and the
+LibTorch libraries bundled with PyTorch 2.7.1+cpu (C++11 ABI).
+
+1. `FUTHARK_BACKEND=multicore ./scripts/test.sh` and `./scripts/test.sh`
+   passed the C smoke test, Odin suite and all 38 reference comparisons.
+   Both runs had zero maximum absolute float error. The default backend
+   emitted identical `RESULT` records before and after the cleanup.
+2. The bridge and C smoke executable built with `-fsanitize=address,leak
+   -fno-omit-frame-pointer` for C and C++. The smoke run with
+   `ASAN_OPTIONS=detect_leaks=1` reported no errors. The default Odin binary
+   ran with GCC's `liblsan.so` preloaded and reported no leaks. The prebuilt
+   LibTorch libraries were not rebuilt with sanitizers.
+3. The README example produced loss 30 and gradient `[2, 4, 6, 8]`.
+   A separate temporary program checked zero-width row sums, a 2×0 by 0×3
+   product, empty tensor copies, short scalar input and shape overflow.
+   An oversized matrix output triggered the expected size-check panic.
+4. With a 128-byte Odin arena, a 512-element F64 copy returned a
+   recoverable allocation error. With Odin's nil allocator, shape, data,
+   Futhark output and error-string allocation each triggered the intended
+   panic. These checks ran outside the repository. Tests and test scripts
+   stayed unchanged.
+
+GPU execution, higher-order derivatives and native out-of-memory handling
+remain unverified.
+
 ## 2026-12-16 — Futhark multicore CPU backend support
 
 ### Changes made

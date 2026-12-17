@@ -1,7 +1,7 @@
 // OdinTORCH: Odin-native tensor mathematics over LibTorch and ATen.
 //
-// Handles are explicit and owned. Every operation returns a new handle and
-// never consumes its inputs. Release handles with destroy(&tensor).
+// Handles are explicit and owned. Tensor results own new handles. Inputs are borrowed.
+// Release each owned handle once with destroy(&tensor).
 package torch
 
 import "core:c"
@@ -26,7 +26,8 @@ Device :: struct {
 	index: i32,
 }
 
-// A owned handle to a LibTorch tensor. The zero value is invalid.
+// The zero value is invalid. Assignment aliases the handle. Use clone for
+// independent storage and a separately owned handle.
 Tensor :: struct {
 	handle: ^OT_Tensor,
 }
@@ -56,11 +57,22 @@ device_count :: proc(kind: Device_Kind) -> i32 {
 }
 
 @(private = "file")
+owned_error :: proc(message: string) -> string {
+	// Returning an empty string would signal success to try_* callers.
+	result, err := strings.clone(message, context.allocator)
+	if err != nil || result == "" {
+		panic("OdinTORCH: failed to allocate an error message")
+	}
+	return result
+}
+
+// Borrowed until the next bridge operation on this thread.
+@(private = "file")
 native_error_string :: proc() -> string {
 	if message := ot_last_error(); message != nil {
-		return strings.clone_from_cstring(message)
+		return string(message)
 	}
-	return strings.clone("OdinTORCH: native operation failed without an error message")
+	return "OdinTORCH: native operation failed without an error message"
 }
 
 @(private = "file")
@@ -96,18 +108,34 @@ shape_ptr :: proc(shape: []i64) -> [^]i64 {
 }
 
 @(private = "file")
-checked_numel :: proc(shape: []i64) -> i64 {
+slice_input :: proc(data: []$T, shape: []i64) -> ([^]T, string) {
+	// Both results are borrowed. Only try_* callers need an owned error.
 	count: i64 = 1
 	for dim in shape {
 		if dim < 0 {
-			panic("OdinTORCH: shape dimensions must be non-negative")
+			return nil, "OdinTORCH: shape dimensions must be non-negative"
 		}
 		if dim != 0 && count > max(i64) / dim {
-			panic("OdinTORCH: shape element count overflows i64")
+			return nil, "OdinTORCH: shape element count overflows i64"
 		}
 		count *= dim
 	}
-	return count
+	if i64(len(data)) < count {
+		return nil, "OdinTORCH: data slice is shorter than the shape requires"
+	}
+	if count == 0 {
+		return nil, ""
+	}
+	return raw_data(data), ""
+}
+
+@(private = "file")
+checked_input :: proc(data: []$T, shape: []i64) -> [^]T {
+	ptr, err := slice_input(data, shape)
+	if err != "" {
+		panic(err)
+	}
+	return ptr
 }
 
 // Creation -------------------------------------------------------------------
@@ -158,16 +186,8 @@ arange :: proc(start, end: f64, step := 1.0, dtype := DType.F64, device := Devic
 // from_slice_* copies the caller's slice into LibTorch-owned storage. The
 // slice must contain at least prod(shape) elements.
 from_slice_f32 :: proc(data: []f32, shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> Tensor {
-	count := checked_numel(shape)
-	if i64(len(data)) < count {
-		panic("OdinTORCH: data slice is shorter than the shape requires")
-	}
-	ptr: [^]f32 = nil
-	if count > 0 {
-		ptr = raw_data(data)
-	}
 	return wrap(ot_tensor_from_f32(
-		ptr,
+		checked_input(data, shape),
 		shape_ptr(shape),
 		c.size_t(len(shape)),
 		i32(dtype),
@@ -178,16 +198,8 @@ from_slice_f32 :: proc(data: []f32, shape: []i64, dtype := DType.F32, requires_g
 }
 
 from_slice_f64 :: proc(data: []f64, shape: []i64, dtype := DType.F64, requires_grad := false, device := Device{}) -> Tensor {
-	count := checked_numel(shape)
-	if i64(len(data)) < count {
-		panic("OdinTORCH: data slice is shorter than the shape requires")
-	}
-	ptr: [^]f64 = nil
-	if count > 0 {
-		ptr = raw_data(data)
-	}
 	return wrap(ot_tensor_from_f64(
-		ptr,
+		checked_input(data, shape),
 		shape_ptr(shape),
 		c.size_t(len(shape)),
 		i32(dtype),
@@ -198,16 +210,8 @@ from_slice_f64 :: proc(data: []f64, shape: []i64, dtype := DType.F64, requires_g
 }
 
 from_slice_i64 :: proc(data: []i64, shape: []i64, dtype := DType.I64, requires_grad := false, device := Device{}) -> Tensor {
-	count := checked_numel(shape)
-	if i64(len(data)) < count {
-		panic("OdinTORCH: data slice is shorter than the shape requires")
-	}
-	ptr: [^]i64 = nil
-	if count > 0 {
-		ptr = raw_data(data)
-	}
 	return wrap(ot_tensor_from_i64(
-		ptr,
+		checked_input(data, shape),
 		shape_ptr(shape),
 		c.size_t(len(shape)),
 		i32(dtype),
@@ -218,16 +222,8 @@ from_slice_i64 :: proc(data: []i64, shape: []i64, dtype := DType.I64, requires_g
 }
 
 from_slice_i32 :: proc(data: []i32, shape: []i64, dtype := DType.I32, requires_grad := false, device := Device{}) -> Tensor {
-	count := checked_numel(shape)
-	if i64(len(data)) < count {
-		panic("OdinTORCH: data slice is shorter than the shape requires")
-	}
-	ptr: [^]i32 = nil
-	if count > 0 {
-		ptr = raw_data(data)
-	}
 	return wrap(ot_tensor_from_i32(
-		ptr,
+		checked_input(data, shape),
 		shape_ptr(shape),
 		c.size_t(len(shape)),
 		i32(dtype),
@@ -255,13 +251,18 @@ numel :: proc(t: Tensor) -> i64 {
 	return value
 }
 
+// Delete the returned dimensions with the same allocator used by this call.
 shape :: proc(t: Tensor) -> []i64 {
 	handle := handle_of(t)
 	count := int(rank(t))
-	result := make([]i64, count)
+	result, err := make([]i64, count, context.allocator)
+	if err != nil || len(result) != count {
+		panic("OdinTORCH: failed to allocate tensor dimensions")
+	}
 	for i in 0 ..< count {
 		dim := ot_tensor_dim(handle, c.size_t(i))
 		if dim < 0 {
+			delete(result)
 			fail()
 		}
 		result[i] = dim
@@ -325,7 +326,7 @@ item_f64 :: proc(t: Tensor) -> f64 {
 	return out
 }
 
-// item_i64 converts floating-point scalars by truncation.
+// item_i64 truncates toward zero and rejects nonfinite or out-of-range values.
 item_i64 :: proc(t: Tensor) -> i64 {
 	out: i64
 	if !ot_tensor_item_i64(handle_of(t), &out) {
@@ -334,18 +335,32 @@ item_i64 :: proc(t: Tensor) -> i64 {
 	return out
 }
 
-// to_*_slice returns a new slice owned by the caller. These are explicit copies.
+// The caller checks the dtype before requesting a copy. On failure this
+// helper releases any allocation and returns a borrowed diagnostic.
+@(private = "file")
+copy_data :: proc($T: typeid, handle: ^OT_Tensor, count: i64) -> ([]T, string) {
+	if count > i64(max(int) / size_of(T)) {
+		return nil, "OdinTORCH: tensor byte size overflows int"
+	}
+	result, err := make([]T, int(count), context.allocator)
+	if err != nil || len(result) != int(count) {
+		return nil, "OdinTORCH: failed to allocate tensor data"
+	}
+	if count > 0 && !ot_tensor_copy_data(handle, raw_data(result), c.size_t(len(result) * size_of(T))) {
+		delete(result)
+		return nil, native_error_string()
+	}
+	return result, ""
+}
+
+// The caller owns each typed copy and must delete it with the same allocator.
 to_f32_slice :: proc(t: Tensor) -> []f32 {
 	if dtype(t) != .F32 {
 		panic("OdinTORCH: to_f32_slice requires an F32 tensor")
 	}
-	count := int(numel(t))
-	result := make([]f32, count)
-	if count == 0 {
-		return result
-	}
-	if !ot_tensor_copy_data(handle_of(t), rawptr(raw_data(result)), c.size_t(count * size_of(f32))) {
-		fail()
+	result, err := copy_data(f32, t.handle, numel(t))
+	if err != "" {
+		panic(err)
 	}
 	return result
 }
@@ -354,13 +369,9 @@ to_f64_slice :: proc(t: Tensor) -> []f64 {
 	if dtype(t) != .F64 {
 		panic("OdinTORCH: to_f64_slice requires an F64 tensor")
 	}
-	count := int(numel(t))
-	result := make([]f64, count)
-	if count == 0 {
-		return result
-	}
-	if !ot_tensor_copy_data(handle_of(t), rawptr(raw_data(result)), c.size_t(count * size_of(f64))) {
-		fail()
+	result, err := copy_data(f64, t.handle, numel(t))
+	if err != "" {
+		panic(err)
 	}
 	return result
 }
@@ -369,13 +380,9 @@ to_i64_slice :: proc(t: Tensor) -> []i64 {
 	if dtype(t) != .I64 {
 		panic("OdinTORCH: to_i64_slice requires an I64 tensor")
 	}
-	count := int(numel(t))
-	result := make([]i64, count)
-	if count == 0 {
-		return result
-	}
-	if !ot_tensor_copy_data(handle_of(t), rawptr(raw_data(result)), c.size_t(count * size_of(i64))) {
-		fail()
+	result, err := copy_data(i64, t.handle, numel(t))
+	if err != "" {
+		panic(err)
 	}
 	return result
 }
@@ -384,13 +391,9 @@ to_i32_slice :: proc(t: Tensor) -> []i32 {
 	if dtype(t) != .I32 {
 		panic("OdinTORCH: to_i32_slice requires an I32 tensor")
 	}
-	count := int(numel(t))
-	result := make([]i32, count)
-	if count == 0 {
-		return result
-	}
-	if !ot_tensor_copy_data(handle_of(t), rawptr(raw_data(result)), c.size_t(count * size_of(i32))) {
-		fail()
+	result, err := copy_data(i32, t.handle, numel(t))
+	if err != "" {
+		panic(err)
 	}
 	return result
 }
@@ -576,7 +579,7 @@ backward :: proc(t: Tensor) {
 	}
 }
 
-// backward_with_grad supplies the vector for a vector-Jacobian product.
+// The gradient for a vector-Jacobian product must match the output shape.
 backward_with_grad :: proc(t, gradient: Tensor) {
 	if !ot_tensor_backward(handle_of(t), handle_of(gradient)) {
 		fail()
@@ -585,16 +588,12 @@ backward_with_grad :: proc(t, gradient: Tensor) {
 
 // backward_ex runs backward with explicit retain_graph and create_graph flags.
 backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, create_graph := false) {
-	grad_handle: ^OT_Tensor = nil
-	if gradient.handle != nil {
-		grad_handle = gradient.handle
-	}
-	if !ot_tensor_backward_ex(handle_of(t), grad_handle, retain_graph, create_graph) {
+	if !ot_tensor_backward_ex(handle_of(t), gradient.handle, retain_graph, create_graph) {
 		fail()
 	}
 }
 
-// zero_grad zeroes an existing leaf gradient in place. It is a no-op when no
+// zero_grad zeroes an existing gradient in place. It is a no-op when no
 // gradient exists yet. It does not free the gradient buffer.
 zero_grad :: proc(t: Tensor) {
 	if !ot_tensor_zero_grad(handle_of(t)) {
@@ -602,7 +601,15 @@ zero_grad :: proc(t: Tensor) {
 	}
 }
 
-// has_grad reports whether a leaf tensor has an accumulated gradient.
+// clear_grad drops the accumulated gradient, breaking create_graph reference
+// cycles. Previously returned gradient handles remain owned by the caller.
+clear_grad :: proc(t: Tensor) {
+	if !ot_tensor_clear_grad(handle_of(t)) {
+		fail()
+	}
+}
+
+// has_grad reports whether a leaf or retained non-leaf has an accumulated gradient.
 has_grad :: proc(t: Tensor) -> bool {
 	value := ot_tensor_has_grad(handle_of(t))
 	if value < 0 {
@@ -611,7 +618,7 @@ has_grad :: proc(t: Tensor) -> bool {
 	return value != 0
 }
 
-// grad returns a handle to the leaf gradient. The bool is false when no
+// grad returns an owned handle to the accumulated gradient. The bool is false when no
 // gradient has been accumulated. Destroy the returned handle when done.
 grad :: proc(t: Tensor) -> (Tensor, bool) {
 	handle := ot_tensor_grad(handle_of(t))
@@ -626,7 +633,7 @@ grad :: proc(t: Tensor) -> (Tensor, bool) {
 
 // Destruction ----------------------------------------------------------------
 
-// destroy releases the native tensor. It is safe to call more than once.
+// destroy releases the native tensor. Repeated calls on the same variable are safe.
 destroy :: proc(t: ^Tensor) {
 	if t == nil || t.handle == nil {
 		return
@@ -637,13 +644,13 @@ destroy :: proc(t: ^Tensor) {
 
 // Recoverable API ------------------------------------------------------------
 //
-// Each try_* procedure returns an empty string on success, or a heap-allocated
-// error message (free with delete(err)) on failure instead of panicking.
+// Each try_* procedure returns an empty string on success, or an error string
+// owned by the caller (delete with the same context.allocator).
 
 @(private = "file")
 try_wrap :: proc(handle: ^OT_Tensor) -> (Tensor, string) {
 	if handle == nil {
-		return Tensor{}, native_error_string()
+		return Tensor{}, owned_error(native_error_string())
 	}
 	return Tensor{handle = handle}, ""
 }
@@ -651,7 +658,7 @@ try_wrap :: proc(handle: ^OT_Tensor) -> (Tensor, string) {
 @(private = "file")
 try_handle_of :: proc(t: Tensor) -> (^OT_Tensor, string) {
 	if t.handle == nil {
-		return nil, strings.clone("OdinTORCH: use of an uninitialized or destroyed Tensor")
+		return nil, owned_error("OdinTORCH: use of an uninitialized or destroyed Tensor")
 	}
 	return t.handle, ""
 }
@@ -668,22 +675,9 @@ try_zeros :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, devi
 }
 
 try_from_slice_f64 :: proc(data: []f64, shape: []i64, dtype := DType.F64, requires_grad := false, device := Device{}) -> (Tensor, string) {
-	count: i64 = 1
-	for dim in shape {
-		if dim < 0 {
-			return Tensor{}, strings.clone("OdinTORCH: shape dimensions must be non-negative")
-		}
-		if dim != 0 && count > max(i64) / dim {
-			return Tensor{}, strings.clone("OdinTORCH: shape element count overflows i64")
-		}
-		count *= dim
-	}
-	if i64(len(data)) < count {
-		return Tensor{}, strings.clone("OdinTORCH: data slice is shorter than the shape requires")
-	}
-	ptr: [^]f64 = nil
-	if count > 0 {
-		ptr = raw_data(data)
+	ptr, err := slice_input(data, shape)
+	if err != "" {
+		return Tensor{}, owned_error(err)
 	}
 	return try_wrap(ot_tensor_from_f64(
 		ptr,
@@ -737,12 +731,8 @@ try_backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, 
 	if err != "" {
 		return err
 	}
-	grad_handle: ^OT_Tensor = nil
-	if gradient.handle != nil {
-		grad_handle = gradient.handle
-	}
-	if !ot_tensor_backward_ex(h, grad_handle, retain_graph, create_graph) {
-		return native_error_string()
+	if !ot_tensor_backward_ex(h, gradient.handle, retain_graph, create_graph) {
+		return owned_error(native_error_string())
 	}
 	return ""
 }
@@ -754,23 +744,18 @@ try_to_f64_slice :: proc(t: Tensor) -> ([]f64, string) {
 	}
 	dt := ot_tensor_dtype(h)
 	if dt < 0 {
-		return nil, native_error_string()
+		return nil, owned_error(native_error_string())
 	}
 	if DType(dt) != .F64 {
-		return nil, strings.clone("OdinTORCH: try_to_f64_slice requires an F64 tensor")
+		return nil, owned_error("OdinTORCH: try_to_f64_slice requires an F64 tensor")
 	}
 	n := ot_tensor_numel(h)
 	if n < 0 {
-		return nil, native_error_string()
+		return nil, owned_error(native_error_string())
 	}
-	count := int(n)
-	result := make([]f64, count)
-	if count == 0 {
-		return result, ""
-	}
-	if !ot_tensor_copy_data(h, rawptr(raw_data(result)), c.size_t(count * size_of(f64))) {
-		delete(result)
-		return nil, native_error_string()
+	result, copy_err := copy_data(f64, h, n)
+	if copy_err != "" {
+		return nil, owned_error(copy_err)
 	}
 	return result, ""
 }
