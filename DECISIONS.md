@@ -1,8 +1,8 @@
 # OdinTORCH Decisions
 
 Architecture Decision Records (ADRs) for choices that shape the code. Each
-record states context, decision, alternatives and consequences. Dates are
-2026-12-15 unless noted.
+record states context, decision, alternatives and consequences. The original decisions date to
+2026-12-15. Updates through 2026-12-17 reflect the current CPU baseline.
 
 ## ADR-001: Hand-written C ABI boundary over LibTorch, not direct C++ FFI
 
@@ -48,11 +48,9 @@ the native interface; Odin declares it in `torch/c.odin` and wraps it in
 - Use Python/PyTorch as the backend: rejected because this is an Odin-native
   library over LibTorch, not Python embedding.
 
-**Consequences.** Every native op costs an extra wrapper layer and a heap
-`ot_tensor`, and new ops must be added in three places (header, C++ bridge,
-Odin). In return, Odin never sees C++ types or mangled names, and all errors
-cross one controlled boundary. The ABI only promises what this project tests,
-not full LibTorch coverage.
+**Consequences.** Each tensor result requires a heap-allocated `ot_tensor`.
+New operations need a C declaration, a C++ implementation and Odin bindings.
+Odin code depends only on the C interface, which covers a subset of LibTorch.
 
 ## ADR-002: Owned opaque handles with explicit destruction
 
@@ -63,10 +61,11 @@ tensors use C++ RAII and intrusive reference counting. Tensor results sometimes
 share storage internally (views), and autograd keeps graph state alive.
 
 **Decision.** `ot_tensor` is an opaque heap wrapper containing one
-`torch::Tensor`; Odin's `Tensor` owns exactly one `ot_tensor*`. Every creation
-or operation returns a new handle and never consumes inputs. The caller releases
+`torch::Tensor`; Odin's `Tensor` owns exactly one `ot_tensor*`. Each tensor
+result gets a new handle. Operations borrow their inputs. The caller releases
 handles with `ot_tensor_free` via `torch.destroy(&t)`. `destroy` clears the
-handle so repeated calls are no-ops in Odin.
+handle so repeated calls on the same variable are safe. Assignment only
+copies the pointer. Destroying two aliases would double-free the wrapper.
 
 **Alternatives considered.**
 
@@ -76,39 +75,33 @@ handle so repeated calls are no-ops in Odin.
 - Value-struct copy semantics that clone on assignment: rejected because it
   would silently copy large tensors and diverge from normal tensor libraries.
 
-**Consequences.** Users must destroy every handle and free slices returned by
-`to_*_slice`. Inputs remain valid after producing an output. Views may share
-native storage, but the wrapper hides that detail and does not expose a
-zero-copy ABI. Leaks are detectable in principle with native leak checks; no
-automated leak check exists yet.
+**Consequences.** Users must release every owned handle. Returned shapes,
+typed copies, Futhark result slices and nonempty Odin errors belong to the
+caller and use `context.allocator`. Views can share native storage. Inputs
+remain valid after producing an output.
 
-## ADR-003: Thread-local last error plus panicking Odin wrappers
+## ADR-003: Thread-local errors and recoverable wrappers
 
-**Status:** Accepted for the baseline.
+**Status:** Accepted. Extended with `try_*` wrappers on 2026-12-16.
 
-**Context.** The C ABI must not let C++ exceptions cross the boundary, and
-LibTorch reports most invalid shapes, dtypes and autograd misuse via exceptions.
+**Context.** LibTorch reports many failures via C++ exceptions. Odin callers
+need diagnostics that survive the return across the C ABI.
 
-**Decision.** Every C entry point catches `c10::Error`, `std::exception` and
-unknown exceptions and stores a message in a `thread_local std::string`.
-Functions return `NULL`/`false`/`-1` on failure. `ot_last_error()` exposes the
-message, `ot_clear_error()` clears it, and each entry clears it at the start.
-Odin wrappers panic with the native message on failure (`fail()`).
+**Decision.** Fallible bridge operations clear the thread-local error on
+entry and translate exceptions to a message plus `NULL`, `false` or `-1`.
+A static fallback covers failure to store the message. Read `ot_last_error()`
+before the next operation. Cleanup with `ot_tensor_free` preserves the error.
+Default Odin wrappers panic on errors. Selected `try_*` wrappers copy
+diagnostics into caller-owned strings so subsequent calls cannot invalidate
+them. If the copy itself fails, panic to avoid reporting success.
 
-**Alternatives considered.**
+**Alternatives considered.** Per-call error out-parameters would add a
+parameter to every binding. Sentinels alone would lose LibTorch diagnostics.
 
-- C-style error code out-parameters for every function: more verbose in Odin
-  and less natural for a first API; can be added later without breaking the C
-  ABI.
-- Return sentinel values without messages: rejected because LibTorch messages
-  are essential for diagnosing shape/dtype errors.
-
-**Consequences.** A caught panic is not currently possible in the Odin API; a
-future recoverable wrapper layer should expose result values. There is one
-special case: `ot_tensor_grad` returns `NULL` and leaves the error empty when a
-leaf has no gradient, so "no gradient" is distinguishable from "error".
-Non-leaf `.grad()` is not exposed because LibTorch would warn and it is not
-populated by default.
+**Consequences.** Check `ot_last_error()` when a sentinel can also indicate
+success. For example, a leaf without a gradient or an unretained non-leaf
+returns `NULL` from `ot_tensor_grad` with a clear error. Retained non-leaf
+gradients follow the same handle ownership rules as leaf gradients.
 
 ## ADR-004: CPU-first; reject GPU requests until ROCm is verified
 
@@ -131,26 +124,25 @@ placeholder for future work, not a supported backend.
   availability. PyTorch's `DeviceType::HIP`/ROCm build details still need real
   testing.
 - Omit GPU enums until hardware exists: rejected because the enum ids are a
-  stable part of ABI v1 and documents the intended surface; tests explicitly
-  assert rejection on the CPU build.
+  stable part of ABI v1. The tests check backend availability and ROCm
+  rejection on the CPU build.
 
 **Consequences.** No GPU functionality is delivered yet. Enabling ROCm requires
 recording hardware/software versions, adding verified backend queries and
-transfers, validating autograd/numerics against PyTorch ROCm, and updating all
-five project documents.
+transfers, validating autograd/numerics against PyTorch ROCm, and updating the
+project documentation.
 
-## ADR-005: Futhark C backend with generated shared library and explicit copies
+## ADR-005: Futhark CPU backends with explicit copies
 
 **Status:** Accepted.
 
 **Context.** Futhark kernels need to be callable from Odin and exchange data
 with LibTorch tensors. Zero-copy sharing is not demonstrated, and Futhark 0.30.1
-has multiple backends (C, OpenCL, CUDA, HIP/Multicore variants) with different
-runtime requirements.
+offers several backends with different runtime requirements.
 
 **Decision.** Keep Futhark source in `kernels/vector_ops.fut`. At build time run
-`futhark c --library` and compile the generated C into
-`libodintorch_kernels.so`. Bind the generated server API directly in
+`futhark c --library` or `futhark multicore --library` and compile the C into
+`libodintorch_kernels.so`. Bind the generated library API directly in
 `futhark/futhark.odin`. Tensor adapters copy tensor data to Odin slices, then
 into Futhark arrays; outputs copy back through Odin slices and
 `torch.from_slice_f32`. A `Context` owns both the Futhark config and context
@@ -164,14 +156,13 @@ until destruction.
   rejected for now. It would be a provisional sharing experiment and requires
   proving strides, contiguity, allocator lifetime and synchronization. Current
   behavior is explicitly copied.
-- Generate Odin bindings automatically from headers: not done; only two simple
-  signatures are bound by hand, with exact C types checked by the build.
+- Generate Odin bindings automatically from headers. The four entry points
+  and their runtime functions are small enough to bind by hand for now.
 
-**Consequences.** The integration is easy to reason about and validates both
-languages, at the cost of extra copies and a sequential C backend. Multi-array
-dimensions and error cleanup are minimal. The generated code is not committed;
-Futhark must be installed to rebuild kernels. Futhark outputs are not
-differentiable through LibTorch autograd.
+**Consequences.** Both CPU backends use the same Odin interface for 1-D
+and 2-D F32 arrays. Crossing the tensor boundary incurs copies and breaks
+the LibTorch autograd connection. Rebuilding requires Futhark because
+generated sources stay outside version control.
 
 **Failed experiment fixed during baseline.** Freeing the Futhark config right
 after `futhark_context_new` aborted:
@@ -187,7 +178,8 @@ context first, then the config.
 **Context.** The web's "latest" LibTorch path and newer PyTorch wheels change
 over time. The project must record what was actually built and tested.
 
-**Decision.** The baseline is pinned to:
+**Decision.** Record the original toolchain for reproducibility. The build
+scripts rely on the caller to select compatible tools.
 
 - LibTorch 2.7.1+cpu, cxx11 ABI, from
   `https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip`
@@ -195,6 +187,9 @@ over time. The project must record what was actually built and tested.
 - Odin dev-2026-12 (`nightly:709b1cf`)
 - Futhark 0.30.1
 - GCC 13.3.0 for C/C++, Clang 18.1.3 for Odin's Linux link step, CMake 4.5.1
+
+The 2026-12-17 run also verified the LibTorch distribution bundled in the
+matching PyTorch wheel with GCC 14.2 and Clang 19.1.7.
 
 `scripts/build.sh` takes `LIBTORCH_ROOT`, `ODIN`, `FUTHARK`, `CMAKE` and `CC`
 from the environment rather than hard-coding one machine's paths.
@@ -257,3 +252,22 @@ sources: rejected; they are large, toolchain-specific and reproducible from the
 **Consequences.** Consumers must pass the collection flag and library/rpath
 flags (documented in `README.md`). Future packaging can provide an install
 helper without changing package names.
+
+## ADR-009: Preserve graph state on invalid inputs and separate gradient clearing
+
+**Status** Accepted 2026-12-17.
+
+**Context.** A broadcastable gradient with the wrong shape can change
+accumulated gradients and consume the graph. A gradient created with
+`create_graph` can itself hold references back to its leaf.
+
+**Decision.** Require exact shape equality before starting backward. Reject
+disabling gradients on a non-leaf and leave its graph intact. Provide
+`ot_tensor_clear_grad` and `torch.clear_grad` as additive operations in ABI v1.
+They release the stored gradient reference without modifying the derivative
+tensor. Existing independently owned gradient handles remain usable.
+
+**Alternatives and consequences.** Changing `zero_grad` to drop the reference
+would break callers relying on the buffer remaining available. Keep both
+operations and require callers to clear references after creating a gradient
+graph. Clients using the new symbol need a rebuilt bridge.

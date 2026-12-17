@@ -1,4 +1,4 @@
--- Data-parallel elementwise kernels compiled by the Futhark C backend.
+-- F32 vector and matrix kernels for the c and multicore CPU backends.
 -- The generated library is wrapped by futhark/futhark.odin.
 
 entry vector_add (n: i64) (xs: [n]f32) (ys: [n]f32) : [n]f32 =

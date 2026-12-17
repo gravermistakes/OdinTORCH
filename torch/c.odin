@@ -84,6 +84,7 @@ foreign odintorch {
 	ot_tensor_backward :: proc(t: ^OT_Tensor, gradient: ^OT_Tensor) -> bool ---
 	ot_tensor_backward_ex :: proc(t: ^OT_Tensor, gradient: ^OT_Tensor, retain_graph: bool, create_graph: bool) -> bool ---
 	ot_tensor_zero_grad :: proc(t: ^OT_Tensor) -> bool ---
+	ot_tensor_clear_grad :: proc(t: ^OT_Tensor) -> bool ---
 	ot_tensor_has_grad :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_grad :: proc(t: ^OT_Tensor) -> ^OT_Tensor ---
 }
