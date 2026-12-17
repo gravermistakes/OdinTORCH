@@ -4,6 +4,77 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Architectural convergence completion (requirements 1–7)
+
+### Changes made
+
+- **Provider contract (`core/provider.odin`, `core/ops.odin`)**:
+  added `Exec_Request`/`Provider_Ops` execution interface, provider registry,
+  result-contract validation, and Odin-owned creation/copy/data primitives.
+  Public operations validate shape, dtype, layout, broadcasting and device
+  semantics in Odin before invoking a provider.
+- **LibTorch primitive provider (`torch/libtorch_provider.odin`,
+  `torch/torch.odin`, `torch/c.odin`)**: rewrote the public API to dispatch
+  through `core/ops.odin` and the Odin-owned autograd graph. The LibTorch
+  provider implements only primitive execution, byte copy and zero mutation
+  and creates tensors without LibTorch autograd. Added additive ABI v1
+  `ot_tensor_zero_data` (`bridge/include/odintorch.h`,
+  `bridge/src/odintorch.cpp`) for in-place gradient zeroing.
+- **Unified differentiation (`core/autograd.odin`)**: added provider-neutral
+  forward wrappers and backward cases for clone, contiguous, dtype/device
+  conversion, slice and index_select; completed explicit-seed provider/device
+  validation; removed direct native storage allocation from backward; fixed
+  registry pointer invalidation during backward by reserving registry capacity
+  and reacquiring graph entry state.
+- **Futhark containment (`futhark/futhark.odin`)**: replaced the single
+  isolated vector-add path with a generic disposable-worker runner for all four
+  kernels and all four tensor adapters. Every path has a recoverable `try_*`
+  API; normal wrappers panic with the contained `Futhark: isolated worker`
+  error. Tensor adapters now attach Odin graph nodes on `Native_CPU` and
+  `LibTorch` providers instead of rejecting tracked LibTorch inputs.
+  `try_vector_add_isolated` remains as a compatibility alias and
+  `futhark.capabilities()` reports the containment/kernel contract.
+- **Verification integrity (`tests/verification/Observations.pm`,
+  `tests/run.pl`, `tests/convergence/`)**: `tests/run.pl` now uses explicit
+  independently specified 38-entry oracle and 30-entry native observation
+  inventories; malformed, duplicate, missing and unexpected observations fail
+  the inventory checks. Added the convergence regression suite as the final
+  top-level subtest. Corrected arithmetic/input mismatches in the newly written
+  convergence fixtures (analytic gradient signs/values for the probe inputs,
+  non-leaf retained gradient equals ones, broadcast and matmul expectations,
+  `try_matmul` mismatch probe shape, OOM injection environment, syntax fixes)
+  while retaining all seven requirement checks.
+- **Documentation**: reconciled `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`
+  (ADR-013), `ROADMAP.md` and `AGENTS.md` with the implemented provider
+  contract, Odin-owned LibTorch differentiation, full Futhark containment,
+  inventories and verified counts.
+
+### Verified results
+
+Environment: Linux x86-64, no GPU. LibTorch/PyTorch 2.7.1+cpu, Odin
+dev-2026-12, Futhark 0.30.1, Perl 5.36, CMake 4.5.1, clang 18.
+
+- `perl tests/run.pl --backend all`: **exit 0, 7/7 top-level TAP subtests**:
+  - Perl comparator self-tests (CI07): **13/13**
+  - Oracle and native inventories independently specified: **4/4**
+  - Futhark backend `c`: **94/94** (includes 38 oracle + inventory, analytical,
+    metamorphic, CTest, contracts, CI02 normal/OOM containment, investigative
+    suite)
+  - Futhark backend `multicore`: **94/94**
+  - Native Odin CPU provider: **64/64** (30 native observations plus inventory
+    and oracle checks)
+  - Differential provider equivalence (Native Odin vs LibTorch): **61/61**
+  - Architectural convergence regression suite: **2/2** (invokes focused suite)
+- `perl tests/convergence/run.pl`: **exit 0, 7/7 requirements**:
+  - Requirement 1 Odin-owned differentiation across providers: **38/38**
+  - Requirement 2 Native-provider public API parity: **30/30**
+  - Requirement 3 Odin-owned semantic validation and metadata: **15/15**
+  - Requirement 4 Futhark containment on all supported paths: **41/41**
+  - Requirement 5 Verification observation inventory integrity: **5/5**
+  - Requirement 6 Coherent provider execution interface: **14/14**
+  - Requirement 7 Documentation reconciled with implementation: **5/5**
+
+
 ## 2026-12-17 — Phase G: Documentation convergence and final verification
 
 ### Changes made
