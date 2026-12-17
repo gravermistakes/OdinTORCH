@@ -4,6 +4,31 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase B: Computational integrity stabilization (CI01–CI07)
+
+### Changes made
+
+- **CI07** (`bridge/tests/smoke.c`): updated `check_close` to reject non-finite
+  `actual`, `expected`, and `tolerance` values (`!isfinite(...)`).
+- **CI03** (`torch/torch.odin`): changed `backward_ex` and `try_backward_ex`
+  to accept `gradient: Maybe(Tensor) = nil` so an explicit destroyed gradient
+  is validated and rejected rather than treated as an omitted unit gradient.
+- **CI05** (`bridge/src/odintorch.cpp`): implemented rank-0 scalar semantics
+  for `ot_tensor_sum_dim`, `ot_tensor_mean_dim`, and `ot_tensor_argmax` at
+  `dim=0` and `dim=-1` while keeping out-of-range axes rejected.
+- **CI01** (`futhark/futhark.odin`): added `reject_tracked` guard so raw
+  Futhark tensor adapters explicitly reject tracked (`requires_grad`) inputs
+  when grad mode is enabled instead of silently detaching the graph.
+- **CI02** (`futhark/futhark.odin`): added disposable subprocess containment
+  (`try_vector_add_isolated` via `posix.fork`/`pipe`/`waitpid`) to isolate
+  Futhark 0.30.1 unchecked allocations into recoverable Odin errors.
+
+### Verified results
+
+- `./scripts/test.sh`: C smoke test passed; 38/38 PyTorch reference checks passed.
+- `tests/contracts/run.sh all`: **18/18 passed, 0 failed, 0 errors** (including
+  `smoke_comparator`).
+
 ## 2026-12-17 — Phase A: Architectural convergence baseline reproduction
 
 Updated `AGENTS.md` and `DECISIONS.md` (ADR-010–ADR-012) to establish

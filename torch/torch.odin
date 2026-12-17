@@ -587,8 +587,13 @@ backward_with_grad :: proc(t, gradient: Tensor) {
 }
 
 // backward_ex runs backward with explicit retain_graph and create_graph flags.
-backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, create_graph := false) {
-	if !ot_tensor_backward_ex(handle_of(t), gradient.handle, retain_graph, create_graph) {
+// An explicit gradient (even if destroyed) is distinguished from an omitted one.
+backward_ex :: proc(t: Tensor, gradient: Maybe(Tensor) = nil, retain_graph := false, create_graph := false) {
+	grad_handle: ^OT_Tensor = nil
+	if g, has_grad := gradient.?; has_grad {
+		grad_handle = handle_of(g)
+	}
+	if !ot_tensor_backward_ex(handle_of(t), grad_handle, retain_graph, create_graph) {
 		fail()
 	}
 }
@@ -726,12 +731,20 @@ try_matmul :: proc(a, b: Tensor) -> (Tensor, string) {
 	return try_wrap(ot_tensor_matmul(ha, hb))
 }
 
-try_backward_ex :: proc(t: Tensor, gradient := Tensor{}, retain_graph := false, create_graph := false) -> string {
+try_backward_ex :: proc(t: Tensor, gradient: Maybe(Tensor) = nil, retain_graph := false, create_graph := false) -> string {
 	h, err := try_handle_of(t)
 	if err != "" {
 		return err
 	}
-	if !ot_tensor_backward_ex(h, gradient.handle, retain_graph, create_graph) {
+	grad_handle: ^OT_Tensor = nil
+	if g, has_grad := gradient.?; has_grad {
+		gh, g_err := try_handle_of(g)
+		if g_err != "" {
+			return g_err
+		}
+		grad_handle = gh
+	}
+	if !ot_tensor_backward_ex(h, grad_handle, retain_graph, create_graph) {
 		return owned_error(native_error_string())
 	}
 	return ""

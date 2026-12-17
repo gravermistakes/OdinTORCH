@@ -17,7 +17,8 @@ static int failures = 0;
 
 static void check_close(double actual, double expected, double tolerance,
                         const char *message) {
-  if (fabs(actual - expected) > tolerance) {
+  if (!isfinite(actual) || !isfinite(expected) || !isfinite(tolerance) ||
+      fabs(actual - expected) > tolerance) {
     fprintf(stderr, "FAIL: %s: got %.17g, expected %.17g\n", message, actual,
             expected);
     failures++;

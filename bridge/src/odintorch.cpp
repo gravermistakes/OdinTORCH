@@ -738,6 +738,12 @@ ot_tensor *ot_tensor_sum_all(const ot_tensor *a) {
 ot_tensor *ot_tensor_sum_dim(const ot_tensor *a, int64_t dim, bool keepdim) {
   OT_BEGIN
   const auto &value = value_of(a);
+  if (value.dim() == 0) {
+    if (dim != 0 && dim != -1) {
+      throw std::out_of_range("dimension out of range for scalar tensor");
+    }
+    return wrap(value.unsqueeze(0).sum(0, false));
+  }
   const int64_t d = normalize_dim(dim, value.dim());
   return wrap(value.sum(at::IntArrayRef(&d, 1), keepdim));
   OT_END(nullptr)
@@ -752,6 +758,12 @@ ot_tensor *ot_tensor_mean_all(const ot_tensor *a) {
 ot_tensor *ot_tensor_mean_dim(const ot_tensor *a, int64_t dim, bool keepdim) {
   OT_BEGIN
   const auto &value = value_of(a);
+  if (value.dim() == 0) {
+    if (dim != 0 && dim != -1) {
+      throw std::out_of_range("dimension out of range for scalar tensor");
+    }
+    return wrap(value.unsqueeze(0).mean(0, false));
+  }
   const int64_t d = normalize_dim(dim, value.dim());
   return wrap(value.mean(at::IntArrayRef(&d, 1), keepdim));
   OT_END(nullptr)
@@ -772,6 +784,12 @@ ot_tensor *ot_tensor_max_all(const ot_tensor *a) {
 ot_tensor *ot_tensor_argmax(const ot_tensor *a, int64_t dim, bool keepdim) {
   OT_BEGIN
   const auto &value = value_of(a);
+  if (value.dim() == 0) {
+    if (dim != 0 && dim != -1) {
+      throw std::out_of_range("dimension out of range for scalar tensor");
+    }
+    return wrap(torch::zeros({}, value.options().dtype(torch::kInt64)));
+  }
   const int64_t d = normalize_dim(dim, value.dim());
   return wrap(value.argmax(d, keepdim));
   OT_END(nullptr)

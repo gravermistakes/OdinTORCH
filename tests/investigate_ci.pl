@@ -32,13 +32,13 @@ ok($ci03_rc == 0 && $ci03 =~ /^REJECTED=/, "CI03: destroyed explicit gradient se
 
 # CI04: exp(x) first and second derivative at x=3
 my $ci04 = `$probe ci04 2>&1`;
-chomp $ci04;
-if ($ci04 =~ /^D1=([^\s]+) D2=([^\s]+)/) {
+if ($ci04 =~ /^D1=([^\s]+) D2=([^\s]+)/m) {
     my ($d1, $d2) = ($1, $2);
     my $exp3 = exp(3.0);
     ok(abs($d1 - $exp3) < 1e-10 && abs($d2 - $exp3) < 1e-10,
        "CI04: exp(3) d1=$d1 d2=$d2 ~= $exp3");
 } else {
+    chomp $ci04;
     fail("CI04: exp(3) probe failed ($ci04)");
 }
 
