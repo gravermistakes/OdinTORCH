@@ -4,6 +4,22 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-16 — Futhark multicore CPU backend support
+
+### Changes made
+
+- `scripts/build.sh`: added `FUTHARK_BACKEND` (`c` or `multicore`, default `c`),
+  linking `multicore` with `-lm -lpthread` and rejecting unknown backends.
+- `README.md`: documented `FUTHARK_BACKEND=multicore`.
+
+### Verified test results (2026-12-16)
+
+Run: `FUTHARK_BACKEND=multicore ./scripts/test.sh` (exit status 0).
+
+- **C ABI smoke test**: `C ABI smoke test passed (LibTorch 2.7.1, ABI 1)`.
+- **Odin tests**: `ODIN_TESTS_PASSED` (`CPU=true CUDA=false ROCm=false`).
+- **PyTorch reference comparison**: `ALL_REFERENCE_CHECKS_PASSED: 38 cases, worst float abs error 0.000e+00 (all compared values exact)`.
+
 ## 2026-12-16 — Recoverable Odin error API and ASan/LSan verification
 
 ### Changes made

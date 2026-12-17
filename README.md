@@ -84,7 +84,9 @@ export PYTHON=/path/to/python-with-torch
 4. Compare the Odin test's `RESULT` records with PyTorch reference values.
 
 To build without running tests, use `./scripts/build.sh`. Build products go to
-`build/` and are ignored by git.
+`build/` and are ignored by git. Set `FUTHARK_BACKEND=multicore` to compile the
+Futhark kernels with Futhark's multi-threaded CPU `multicore` backend instead of
+the sequential `c` backend.
 
 ## Small example
 
