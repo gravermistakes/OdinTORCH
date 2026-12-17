@@ -14,6 +14,8 @@ main :: proc() {
 
 	switch mode {
 	case "ci01":
+		prev := torch.set_provider(.Native_CPU)
+		defer torch.set_provider(prev)
 		ctx := futhark.create_context()
 		defer futhark.destroy_context(&ctx)
 		x := torch.from_slice_f32([]f32{3.0}, []i64{1}, .F32, true)

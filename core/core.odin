@@ -73,6 +73,7 @@ Tensor_Entry :: struct {
 	retains_grad:  bool,
 	is_leaf:       bool,
 	grad_id:       Tensor_Id,
+	grad_node:     ^Grad_Node,
 }
 
 Registry :: struct {
@@ -410,6 +411,7 @@ register_tensor :: proc(
 			entry.retains_grad = false
 			entry.is_leaf = is_leaf
 			entry.grad_id = Tensor_Id{}
+			entry.grad_node = nil
 			return Tensor_Id{index = u32(i), generation = entry.generation}
 		}
 	}
@@ -429,6 +431,7 @@ register_tensor :: proc(
 		retains_grad  = false,
 		is_leaf       = is_leaf,
 		grad_id       = Tensor_Id{},
+		grad_node     = nil,
 	})
 	return Tensor_Id{index = idx, generation = 1}
 }
@@ -464,6 +467,9 @@ release_tensor :: proc(id: ^Tensor_Id) {
 	}
 	entry.ref_count -= 1
 	if entry.ref_count <= 0 {
+		if entry.grad_node != nil {
+			release_grad_node(&entry.grad_node)
+		}
 		if entry.grad_id.generation != 0 {
 			gid := entry.grad_id
 			entry.grad_id = Tensor_Id{}

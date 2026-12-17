@@ -101,7 +101,7 @@ sub parse_result_lines {
     my %results;
     my $saw_pass = 0;
     for my $line (split /\r?\n/, $text) {
-        $saw_pass = 1 if $line eq 'ODIN_TESTS_PASSED';
+        $saw_pass = 1 if $line eq 'ODIN_TESTS_PASSED' || $line eq 'ODIN_NATIVE_PASSED';
         next unless $line =~ /^RESULT\s+/;
         my @parts = split /\s+/, $line;
         die "Malformed RESULT line: $line\n" if @parts < 5;
@@ -312,6 +312,44 @@ for my $fb (@backends_to_run) {
         chomp $ci02_oom;
         ok($ci02_oom_rc == 0 && $ci02_oom =~ /^ISOLATED_ERR=Futhark: isolated worker/m,
            "CI02 OOM fault-injection contained into recoverable error ($fb)");
+
+        my $ci_out = `perl "$root/tests/investigate_ci.pl" 2>&1`;
+        is($? >> 8, 0, "CI01/CI03/CI04/CI05/CI07 investigative suite passed ($fb)") or diag($ci_out);
+    };
+}
+
+my $native_results;
+if ($backend eq 'all' || $backend eq 'native') {
+    subtest 'Native Odin CPU provider (no LibTorch, no Futhark)' => sub {
+        my $native_bin = "$root/build/bin/odintorch_native_tests";
+        my $build_out = `"$odin" build "$root/tests/native" -collection:odintorch="$root" -out:"$native_bin" 2>&1`;
+        is($? >> 8, 0, 'pure Odin native binary built without LibTorch or Futhark') or diag($build_out);
+
+        my $native_out = `"$native_bin" 2>&1`;
+        is($? >> 8, 0, 'odintorch_native_tests exited 0') or diag($native_out);
+
+        my ($saw_pass, $got_native) = parse_result_lines($native_out);
+        ok($saw_pass, 'ODIN_NATIVE_PASSED marker present');
+        $native_results = $got_native;
+
+        for my $name (sort keys %$got_native) {
+            if (exists $oracle_cases->{$name}) {
+                my ($ok, $info) = compare_observations($got_native->{$name}, $oracle_cases->{$name});
+                ok($ok, "native vs oracle: $name") or diag($info);
+            }
+        }
+    };
+}
+
+if ($backend eq 'all' && $native_results) {
+    subtest 'Differential provider equivalence (Native Odin vs LibTorch)' => sub {
+        my $odin_out = `"$root/build/bin/odintorch_odin_tests" 2>&1`;
+        my (undef, $got_lt) = parse_result_lines($odin_out);
+        for my $name (sort keys %$native_results) {
+            next unless exists $got_lt->{$name};
+            my ($ok, $info) = compare_observations($native_results->{$name}, $got_lt->{$name});
+            ok($ok, "differential equivalence: $name") or diag($info);
+        }
     };
 }
 

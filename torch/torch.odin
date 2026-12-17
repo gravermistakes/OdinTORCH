@@ -27,6 +27,33 @@ Device :: struct {
 	index: i32,
 }
 
+Provider :: enum {
+	LibTorch,
+	Native_CPU,
+}
+
+@(private = "file")
+g_provider := Provider.LibTorch
+
+set_provider :: proc(p: Provider) -> Provider {
+	prev := g_provider
+	g_provider = p
+	return prev
+}
+
+current_provider :: proc() -> Provider {
+	return g_provider
+}
+
+provider_of :: proc(t: Tensor) -> Provider {
+	e := require_entry(t)
+	return .Native_CPU if e.backend == .Native_CPU else .LibTorch
+}
+
+from_native_id :: proc(id: core.Tensor_Id) -> Tensor {
+	return Tensor{id = id, handle = nil}
+}
+
 // The zero value is invalid. Handles are generation-checked via odintorch:core:
 // destroying one alias invalidates stale copies safely. Use retain(t) to share
 // an owned handle or clone(t) for independent storage.
@@ -122,12 +149,36 @@ register_handle :: proc(handle: ^OT_Tensor) -> Tensor {
 }
 
 @(private = "file")
-handle_of :: proc(t: Tensor) -> ^OT_Tensor {
-	if t.handle == nil {
-		panic("OdinTORCH: use of an uninitialized or destroyed Tensor")
+require_entry :: proc(t: Tensor) -> ^core.Tensor_Entry {
+	entry, ok := core.get_tensor(t.id)
+	if !ok {
+		panic("OdinTORCH: use of an uninitialized, stale, or destroyed Tensor")
 	}
+	return entry
+}
+
+@(private = "file")
+is_native :: proc(t: Tensor) -> bool {
+	entry, ok := core.get_tensor(t.id)
+	return ok && entry.backend == .Native_CPU
+}
+
+@(private = "file")
+wrap_native :: proc(tid: core.Tensor_Id, err: string) -> Tensor {
+	if err != "" {
+		msg := err
+		panic(fmt.aprintf("OdinTORCH: %s", msg))
+	}
+	return Tensor{id = tid, handle = nil}
+}
+
+@(private = "file")
+handle_of :: proc(t: Tensor) -> ^OT_Tensor {
 	if _, ok := core.get_tensor(t.id); !ok {
-		panic("OdinTORCH: use of a stale or destroyed Tensor handle")
+		panic("OdinTORCH: use of an uninitialized, stale, or destroyed Tensor")
+	}
+	if t.handle == nil {
+		panic("OdinTORCH: native Odin tensor has no LibTorch handle")
 	}
 	return t.handle
 }
@@ -183,6 +234,9 @@ checked_input :: proc(data: []$T, shape: []i64) -> [^]T {
 
 // zeros creates a tensor filled with zeros. An empty shape creates a scalar.
 zeros :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> Tensor {
+	if g_provider == .Native_CPU {
+		return wrap_native(core.native_zeros(shape, core.DType(dtype), requires_grad, core.Device{kind = core.Device_Kind(device.kind), index = device.index}))
+	}
 	return wrap(ot_tensor_zeros(
 		shape_ptr(shape),
 		c.size_t(len(shape)),
@@ -194,6 +248,9 @@ zeros :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, device :
 }
 
 ones :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> Tensor {
+	if g_provider == .Native_CPU {
+		return wrap_native(core.native_ones(shape, core.DType(dtype), requires_grad, core.Device{kind = core.Device_Kind(device.kind), index = device.index}))
+	}
 	return wrap(ot_tensor_ones(
 		shape_ptr(shape),
 		c.size_t(len(shape)),
@@ -205,6 +262,9 @@ ones :: proc(shape: []i64, dtype := DType.F32, requires_grad := false, device :=
 }
 
 full :: proc(shape: []i64, value: f64, dtype := DType.F32, requires_grad := false, device := Device{}) -> Tensor {
+	if g_provider == .Native_CPU {
+		return wrap_native(core.native_full(shape, value, core.DType(dtype), requires_grad, core.Device{kind = core.Device_Kind(device.kind), index = device.index}))
+	}
 	return wrap(ot_tensor_full(
 		shape_ptr(shape),
 		c.size_t(len(shape)),
@@ -227,6 +287,9 @@ arange :: proc(start, end: f64, step := 1.0, dtype := DType.F64, device := Devic
 // from_slice_* copies the caller's slice into LibTorch-owned storage. The
 // slice must contain at least prod(shape) elements.
 from_slice_f32 :: proc(data: []f32, shape: []i64, dtype := DType.F32, requires_grad := false, device := Device{}) -> Tensor {
+	if g_provider == .Native_CPU {
+		return wrap_native(core.native_from_f32(data, shape, core.DType(dtype), requires_grad, core.Device{kind = core.Device_Kind(device.kind), index = device.index}))
+	}
 	return wrap(ot_tensor_from_f32(
 		checked_input(data, shape),
 		shape_ptr(shape),
@@ -239,6 +302,9 @@ from_slice_f32 :: proc(data: []f32, shape: []i64, dtype := DType.F32, requires_g
 }
 
 from_slice_f64 :: proc(data: []f64, shape: []i64, dtype := DType.F64, requires_grad := false, device := Device{}) -> Tensor {
+	if g_provider == .Native_CPU {
+		return wrap_native(core.native_from_f64(data, shape, core.DType(dtype), requires_grad, core.Device{kind = core.Device_Kind(device.kind), index = device.index}))
+	}
 	return wrap(ot_tensor_from_f64(
 		checked_input(data, shape),
 		shape_ptr(shape),
@@ -277,6 +343,9 @@ from_slice_i32 :: proc(data: []i32, shape: []i64, dtype := DType.I32, requires_g
 // Metadata -------------------------------------------------------------------
 
 rank :: proc(t: Tensor) -> i32 {
+	if is_native(t) {
+		return i32(len(require_entry(t).shape))
+	}
 	value := ot_tensor_rank(handle_of(t))
 	if value < 0 {
 		fail()
@@ -285,6 +354,10 @@ rank :: proc(t: Tensor) -> i32 {
 }
 
 numel :: proc(t: Tensor) -> i64 {
+	if is_native(t) {
+		n, _ := core.checked_numel(require_entry(t).shape)
+		return n
+	}
 	value := ot_tensor_numel(handle_of(t))
 	if value < 0 {
 		fail()
@@ -294,6 +367,12 @@ numel :: proc(t: Tensor) -> i64 {
 
 // Delete the returned dimensions with the same allocator used by this call.
 shape :: proc(t: Tensor) -> []i64 {
+	if is_native(t) {
+		e := require_entry(t)
+		res := make([]i64, len(e.shape), context.allocator)
+		copy(res, e.shape)
+		return res
+	}
 	handle := handle_of(t)
 	count := int(rank(t))
 	result, err := make([]i64, count, context.allocator)
@@ -312,6 +391,9 @@ shape :: proc(t: Tensor) -> []i64 {
 }
 
 dtype :: proc(t: Tensor) -> DType {
+	if is_native(t) {
+		return DType(require_entry(t).dtype)
+	}
 	value := ot_tensor_dtype(handle_of(t))
 	if value < 0 {
 		fail()
@@ -320,6 +402,10 @@ dtype :: proc(t: Tensor) -> DType {
 }
 
 device :: proc(t: Tensor) -> Device {
+	if is_native(t) {
+		d := require_entry(t).device
+		return Device{kind = Device_Kind(d.kind), index = d.index}
+	}
 	handle := handle_of(t)
 	kind := ot_tensor_device_kind(handle)
 	if kind < 0 {
@@ -333,6 +419,9 @@ device :: proc(t: Tensor) -> Device {
 }
 
 requires_grad :: proc(t: Tensor) -> bool {
+	if is_native(t) {
+		return require_entry(t).requires_grad
+	}
 	value := ot_tensor_requires_grad(handle_of(t))
 	if value < 0 {
 		fail()
@@ -341,6 +430,9 @@ requires_grad :: proc(t: Tensor) -> bool {
 }
 
 is_leaf :: proc(t: Tensor) -> bool {
+	if is_native(t) {
+		return require_entry(t).is_leaf
+	}
 	value := ot_tensor_is_leaf(handle_of(t))
 	if value < 0 {
 		fail()
@@ -360,6 +452,13 @@ is_contiguous :: proc(t: Tensor) -> bool {
 
 // item_f64 requires a tensor with exactly one element.
 item_f64 :: proc(t: Tensor) -> f64 {
+	if is_native(t) {
+		v, err := core.native_item_f64(t.id)
+		if err != "" {
+			panic(err)
+		}
+		return v
+	}
 	out: f64
 	if !ot_tensor_item_f64(handle_of(t), &out) {
 		fail()
@@ -399,6 +498,13 @@ to_f32_slice :: proc(t: Tensor) -> []f32 {
 	if dtype(t) != .F32 {
 		panic("OdinTORCH: to_f32_slice requires an F32 tensor")
 	}
+	if is_native(t) {
+		res, err := core.native_to_f32_slice(t.id)
+		if err != "" {
+			panic(err)
+		}
+		return res
+	}
 	result, err := copy_data(f32, t.handle, numel(t))
 	if err != "" {
 		panic(err)
@@ -409,6 +515,13 @@ to_f32_slice :: proc(t: Tensor) -> []f32 {
 to_f64_slice :: proc(t: Tensor) -> []f64 {
 	if dtype(t) != .F64 {
 		panic("OdinTORCH: to_f64_slice requires an F64 tensor")
+	}
+	if is_native(t) {
+		res, err := core.native_to_f64_slice(t.id)
+		if err != "" {
+			panic(err)
+		}
+		return res
 	}
 	result, err := copy_data(f64, t.handle, numel(t))
 	if err != "" {
@@ -481,22 +594,37 @@ index_select :: proc(t: Tensor, dim: i64, index: Tensor) -> Tensor {
 // Mathematics ----------------------------------------------------------------
 
 add :: proc(a, b: Tensor) -> Tensor {
+	if is_native(a) && is_native(b) {
+		return wrap_native(core.op_binary(a.id, b.id, .Add))
+	}
 	return wrap(ot_tensor_add(handle_of(a), handle_of(b)))
 }
 
 sub :: proc(a, b: Tensor) -> Tensor {
+	if is_native(a) && is_native(b) {
+		return wrap_native(core.op_binary(a.id, b.id, .Sub))
+	}
 	return wrap(ot_tensor_sub(handle_of(a), handle_of(b)))
 }
 
 mul :: proc(a, b: Tensor) -> Tensor {
+	if is_native(a) && is_native(b) {
+		return wrap_native(core.op_binary(a.id, b.id, .Mul))
+	}
 	return wrap(ot_tensor_mul(handle_of(a), handle_of(b)))
 }
 
 div :: proc(a, b: Tensor) -> Tensor {
+	if is_native(a) && is_native(b) {
+		return wrap_native(core.op_binary(a.id, b.id, .Div))
+	}
 	return wrap(ot_tensor_div(handle_of(a), handle_of(b)))
 }
 
 matmul :: proc(a, b: Tensor) -> Tensor {
+	if is_native(a) && is_native(b) {
+		return wrap_native(core.op_matmul(a.id, b.id))
+	}
 	return wrap(ot_tensor_matmul(handle_of(a), handle_of(b)))
 }
 
@@ -549,6 +677,9 @@ cos :: proc(a: Tensor) -> Tensor {
 }
 
 sum_all :: proc(a: Tensor) -> Tensor {
+	if is_native(a) {
+		return wrap_native(core.op_sum_all(a.id))
+	}
 	return wrap(ot_tensor_sum_all(handle_of(a)))
 }
 
@@ -583,20 +714,25 @@ No_Grad_Guard :: struct {
 }
 
 grad_enabled :: proc() -> bool {
+	if g_provider == .Native_CPU {
+		return core.grad_enabled()
+	}
 	return ot_grad_enabled()
 }
 
 set_grad_enabled :: proc(enabled: bool) -> bool {
-	return ot_set_grad_enabled(enabled)
+	prev_core := core.set_grad_enabled(enabled)
+	prev_ot := ot_set_grad_enabled(enabled)
+	return prev_core if g_provider == .Native_CPU else prev_ot
 }
 
 // begin_no_grad disables gradient tracking and returns a guard for end_no_grad.
 begin_no_grad :: proc() -> No_Grad_Guard {
-	return No_Grad_Guard{previous = ot_set_grad_enabled(false)}
+	return No_Grad_Guard{previous = set_grad_enabled(false)}
 }
 
 end_no_grad :: proc(guard: No_Grad_Guard) {
-	_ = ot_set_grad_enabled(guard.previous)
+	_ = set_grad_enabled(guard.previous)
 }
 
 // set_requires_grad changes a leaf tensor in place.
@@ -615,6 +751,12 @@ retain_grad :: proc(t: Tensor) {
 
 // backward requires a scalar tensor unless a gradient is supplied.
 backward :: proc(t: Tensor) {
+	if is_native(t) {
+		if err := core.op_backward_ex(t.id); err != "" {
+			panic(err)
+		}
+		return
+	}
 	if !ot_tensor_backward(handle_of(t), nil) {
 		fail()
 	}
@@ -667,6 +809,16 @@ has_grad :: proc(t: Tensor) -> bool {
 // grad returns an owned handle to the accumulated gradient. The bool is false when no
 // gradient has been accumulated. Destroy the returned handle when done.
 grad :: proc(t: Tensor) -> (Tensor, bool) {
+	if is_native(t) {
+		gid, ok, err := core.op_grad(t.id)
+		if err != "" {
+			panic(err)
+		}
+		if !ok {
+			return Tensor{}, false
+		}
+		return Tensor{id = gid, handle = nil}, true
+	}
 	handle := ot_tensor_grad(handle_of(t))
 	if handle == nil {
 		if ot_last_error() != nil {
@@ -692,7 +844,7 @@ retain :: proc(t: Tensor) -> Tensor {
 // destroy releases one ownership reference to the tensor. Repeated calls on the
 // same variable are safe, and stale aliases are invalidated via generation checks.
 destroy :: proc(t: ^Tensor) {
-	if t == nil || t.handle == nil {
+	if t == nil || t.id.generation == 0 {
 		return
 	}
 	core.release_tensor(&t.id)
@@ -714,11 +866,11 @@ try_wrap :: proc(handle: ^OT_Tensor) -> (Tensor, string) {
 
 @(private = "file")
 try_handle_of :: proc(t: Tensor) -> (^OT_Tensor, string) {
-	if t.handle == nil {
-		return nil, owned_error("OdinTORCH: use of an uninitialized or destroyed Tensor")
-	}
 	if _, ok := core.get_tensor(t.id); !ok {
-		return nil, owned_error("OdinTORCH: use of a stale or destroyed Tensor handle")
+		return nil, owned_error("OdinTORCH: use of an uninitialized, stale, or destroyed Tensor")
+	}
+	if t.handle == nil {
+		return nil, owned_error("OdinTORCH: native Odin tensor has no LibTorch handle")
 	}
 	return t.handle, ""
 }

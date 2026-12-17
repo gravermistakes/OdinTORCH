@@ -4,6 +4,40 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phases E & F: Native Odin provider, provider interchangeability, and Odin-owned differentiation
+
+### Changes made
+
+- `core/native_provider.odin`: implemented pure-Odin CPU reference provider
+  (`native_capabilities`, `native_zeros/ones/full/eye/arange/from_*`,
+  `native_to_*_slice`, `native_item_*`, `native_clone/to_dtype/reshape/transpose/slice/index_select`,
+  `native_binary/scalar_op/unary/matmul/sum_all/mean_all/min_all/max_all/sum_dim/mean_dim/argmax`)
+  with zero LibTorch or Futhark dependencies.
+- `core/autograd.odin`: implemented Odin-owned reverse-mode differentiation
+  (`Grad_Node`, topological backward pass, `create_graph` for higher-order
+  derivatives, `retain_graph`, `retain_grad`, `zero_grad`, `clear_grad`,
+  `no_grad`, explicit gradient seed validation, and Futhark-accelerated
+  differentiable ops `op_futhark_add_result`, `op_futhark_saxpy_result`,
+  `op_futhark_row_sum_result`, `op_futhark_matmul_result`).
+- Fixed 1-hop reference cycle in `.Exp` and `.Sqrt` backward nodes by saving
+  the input tensor instead of the output tensor; verified `registry_live_counts() == (0, 0)`.
+- `torch/torch.odin`, `futhark/futhark.odin`: added `Provider` selection
+  (`LibTorch`, `Native_CPU`), `set_provider`, `current_provider`, `provider_of`,
+  and wired Futhark tensor adapters on `.Native_CPU` tensors into Odin-owned
+  differentiation (resolving CI01: `f(x)=(x+x)x` at `x=3` produces `FORWARD=18`,
+  `GRAD=12`).
+- `tests/native/main.odin`: added standalone pure-Odin reference workload
+  (built and executed without LibTorch or Futhark).
+- `tests/run.pl`: added `--backend native` execution and differential provider
+  equivalence checks (Native Odin vs LibTorch).
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **5/5 top-level TAP subtests passed**
+  (`1..5`: comparator self-tests 13/13, Futhark `c` 93/93, Futhark `multicore`
+  93/93, Native Odin CPU provider 33/33, Differential equivalence 30/30).
+- `perl tests/investigate_ci.pl`: **5/5 passed** (`CI01`, `CI03`, `CI04`, `CI05`, `CI07`).
+
 ## 2026-12-17 — Phase D: Odin-owned tensor identity, semantics, and generation-checked ownership
 
 ### Changes made

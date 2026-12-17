@@ -11,6 +11,7 @@ import "core:c/libc"
 import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
+import "odintorch:core"
 import "odintorch:torch"
 
 Futhark_Config_Handle :: struct {}
@@ -201,8 +202,11 @@ saxpy :: proc(ctx: ^Context, alpha: f32, x, y: []f32) -> []f32 {
 
 @(private = "file")
 reject_tracked :: proc(t: torch.Tensor, kernel_name: string) {
+	if torch.provider_of(t) == .Native_CPU {
+		return
+	}
 	if torch.grad_enabled() && torch.requires_grad(t) {
-		panic(fmt.aprintf("Futhark %s: tracked input is not supported without Odin-owned differentiation; detach first or disable grad", kernel_name))
+		panic(fmt.aprintf("Futhark %s: tracked input is not supported on LibTorch tensors without Odin-owned differentiation; use Native_CPU provider, detach, or disable grad", kernel_name))
 	}
 }
 
@@ -235,6 +239,13 @@ vector_add_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{i64(len(result_data))}
+	if torch.provider_of(a) == .Native_CPU && torch.provider_of(b) == .Native_CPU {
+		tid, err := core.op_futhark_add_result(a.id, b.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
@@ -250,6 +261,13 @@ saxpy_tensor :: proc(ctx: ^Context, alpha: f32, x, y: torch.Tensor) -> torch.Ten
 	defer delete(result_data)
 
 	result_shape := []i64{i64(len(result_data))}
+	if torch.provider_of(x) == .Native_CPU && torch.provider_of(y) == .Native_CPU {
+		tid, err := core.op_futhark_saxpy_result(alpha, x.id, y.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
@@ -329,6 +347,13 @@ row_sum_tensor :: proc(ctx: ^Context, t: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{dims[0]}
+	if torch.provider_of(t) == .Native_CPU {
+		tid, err := core.op_futhark_row_sum_result(t.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
@@ -358,6 +383,13 @@ matmul_tensor :: proc(ctx: ^Context, a, b: torch.Tensor) -> torch.Tensor {
 	defer delete(result_data)
 
 	result_shape := []i64{a_dims[0], b_dims[1]}
+	if torch.provider_of(a) == .Native_CPU && torch.provider_of(b) == .Native_CPU {
+		tid, err := core.op_futhark_matmul_result(a.id, b.id, result_data, result_shape)
+		if err != "" {
+			panic(err)
+		}
+		return torch.from_native_id(tid)
+	}
 	return torch.from_slice_f32(result_data, result_shape)
 }
 
