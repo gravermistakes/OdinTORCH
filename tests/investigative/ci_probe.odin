@@ -30,6 +30,17 @@ main :: proc() {
 		}
 		defer torch.destroy(&gx)
 		fmt.printfln("FORWARD=%.17g GRAD=%.17g", torch.item_f64(y), torch.item_f64(gx))
+	case "ci02":
+		a := []f32{1, 2, 3, 4}
+		b := []f32{8, 7, 6, 5}
+		res, err := futhark.try_vector_add_isolated(a, b)
+		if err != "" {
+			fmt.printfln("ISOLATED_ERR=%s", err)
+			delete(err)
+			os.exit(0)
+		}
+		defer delete(res)
+		fmt.printfln("ISOLATED_OK=%v,%v,%v,%v", res[0], res[1], res[2], res[3])
 	case "ci03":
 		x := torch.from_slice_f64([]f64{3.0}, []i64{}, .F64, true)
 		defer torch.destroy(&x)

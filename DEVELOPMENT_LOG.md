@@ -4,6 +4,25 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase C: Perl-owned TAP verification architecture
+
+### Changes made
+
+- `tests/python/emit_oracle.py`: added PyTorch behavioral oracle serializer
+  emitting JSON only (no test selection, comparisons, or pass/fail logic).
+- `tests/investigative/oom_inject.c`, `tests/investigative/ci_probe.odin`:
+  added child-only `malloc` OOM fault injection (`liboom_inject.so`) and `ci02`
+  probe for isolated Futhark containment verification.
+- `tests/run.pl`: added Perl TAP (`Test::More`) verification suite supporting
+  `--backend all|c|multicore|native` with comparator self-tests (CI07),
+  PyTorch oracle comparison, independent analytical math assertions, metamorphic
+  invariants, CTest, contract suite, and CI02 OOM fault-injection containment.
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **3/3 top-level TAP subtests passed**
+  (13/13 comparator self-tests, 92/92 on `c`, 92/92 on `multicore`).
+
 ## 2026-12-17 — Phase B: Computational integrity stabilization (CI01–CI07)
 
 ### Changes made
