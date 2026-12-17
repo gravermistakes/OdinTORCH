@@ -4,6 +4,26 @@ Newest entries at the top. Record environment, decisions, failures and
 reproducible test results. Do not rewrite history to make unverified behavior
 look tested.
 
+## 2026-12-17 — Phase G: Documentation convergence and final verification
+
+### Changes made
+
+- Reconciled `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `AGENTS.md`, and
+  `DECISIONS.md` against the implemented Odin-owned computational architecture,
+  provider boundaries (`Native_CPU`, `LibTorch`, Futhark `c`/`multicore`),
+  Odin-owned reverse-mode differentiation, and Perl TAP verification.
+- Added `core.registry_shutdown()` in `core/core.odin` and called it in
+  `tests/native/main.odin`.
+
+### Verified results
+
+- `perl tests/run.pl --backend all`: **5/5 top-level TAP subtests passed**
+  - Comparator self-tests (CI07): **13/13**
+  - Futhark `c` backend: **93/93** (38 PyTorch oracle checks, 4 analytical math checks, 5 metamorphic checks, CTest 2/2, Contracts 18/18, CI02 normal + OOM fault-injection containment, CI01/CI03/CI04/CI05/CI07 investigative suite)
+  - Futhark `multicore` backend: **93/93**
+  - Native Odin CPU provider (no LibTorch, no Futhark): **33/33**
+  - Differential provider equivalence (Native Odin vs LibTorch): **30/30**
+
 ## 2026-12-17 — Phases E & F: Native Odin provider, provider interchangeability, and Odin-owned differentiation
 
 ### Changes made

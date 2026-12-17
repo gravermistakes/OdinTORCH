@@ -297,6 +297,7 @@ main :: proc() {
 	// 9. CI06: zero leaked tensors or storages
 	live_t, live_s := core.registry_live_counts()
 	check(live_t == 0 && live_s == 0, fmt.aprintf("expected 0 live handles, got tensors=%d storages=%d", live_t, live_s))
+	core.registry_shutdown()
 
 	fmt.println("ODIN_NATIVE_PASSED")
 }

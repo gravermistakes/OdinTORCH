@@ -1,60 +1,52 @@
 # OdinTORCH
 
-OdinTORCH is a CPU tensor library for scientific computing in Odin. It uses
-LibTorch and ATen for tensor operations and reverse-mode differentiation,
-and Futhark for four F32 kernels. Tensor handles and data copies have explicit
-owners.
+OdinTORCH is an open-source, Odin-native computational framework for
+general-purpose mathematical and scientific computing. Odin owns public tensor
+identity, generation-checked ownership, semantic validation, provider
+selection, and reverse-mode differentiation; LibTorch and Futhark act as
+replaceable acceleration providers alongside a pure-Odin CPU reference provider.
 
-## CPU baseline
+## Verified CPU capabilities
 
 | Area | Available operations |
 | --- | --- |
+| Core & Ownership | Generation-checked `Tensor_Id`/`Storage_Id` registry, `retain`/`destroy`, centralized shape/stride/broadcast/axis/dtype validation |
+| Providers | Pure Odin `Native_CPU` (runs without LibTorch or Futhark), `LibTorch` (C ABI v1), Futhark (`c` and `multicore` CPU backends, plus subprocess containment) |
 | Tensors | F32, F64, I64 and I32 creation, metadata, typed copies and scalar access |
 | Layout and indexing | Clone, detach, reshape, transpose, contiguous layout, dtype conversion, slicing and index selection |
-| Math | Tensor and scalar arithmetic, matrix multiplication, unary functions, sums, means, global min/max and per-dimension argmax |
-| Autograd | Backward passes with implicit or explicit gradients, graph retention, leaf and retained non-leaf gradients, accumulation, zeroing, clearing and a no-grad guard |
-| Futhark | Vector addition, SAXPY, row sums and matrix multiplication via the sequential `c` or parallel `multicore` backend |
-| Error handling | Panicking wrappers and eight recoverable [`try_*` operations](ARCHITECTURE.md#error-model) |
+| Math | Tensor and scalar arithmetic, matrix multiplication, unary functions, sums, means, global min/max and per-dimension argmax (including rank-0 scalar dims) |
+| Autograd | Odin-owned reverse-mode graph (plus LibTorch provider autograd), implicit/explicit gradients, `retain_graph`, `create_graph` (higher-order `exp(x)` and `x^3`), `retain_grad`, `zero_grad`, `clear_grad`, `no_grad`, and Futhark-backed differentiation on `Native_CPU` |
+| Error handling | Panicking wrappers and recoverable `try_*` operations |
 
-Only CPU device index 0 is available. The bridge rejects CUDA and ROCm
-requests. Futhark adapters copy data and produce tensors outside the LibTorch
-autograd graph. The [autograd notes](ARCHITECTURE.md#autograd) cover the
-verified second derivative of a scalar cubic and how to release gradient
-references after using `create_graph`.
+Only CPU device index 0 is available. CUDA and ROCm requests fail explicitly
+with no CPU fallback.
 
 ## Build and test
 
-The verified Linux x86-64 toolchain uses Odin dev-2026-12
-(`nightly:709b1cf`), Futhark 0.30.1, LibTorch 2.7.1+cpu with the C++11 ABI
-and Python 3.12 with PyTorch 2.7.1+cpu. Install a C compiler, a C++17 compiler,
-CMake 3.20 or newer, Make or Ninja, and Clang on `PATH` for Odin linking.
-
-Run from the repository root with the Python environment active. The CPU
-PyTorch wheel includes the headers, libraries and CMake configuration for
-LibTorch. Alternatively, set `LIBTORCH_ROOT` to the root of the matching
-standalone LibTorch distribution.
+Primary Perl-controlled TAP verification entry point (runs comparator
+self-tests, Futhark `c` and `multicore`, pure-Odin `native` without
+LibTorch/Futhark, differential provider equivalence, analytical math,
+metamorphic invariants, CTest, contract suite, and OOM fault injection):
 
 ```bash
-export PYTHON="$(command -v python3)"
-export LIBTORCH_ROOT="$("$PYTHON" -c 'import pathlib, torch; print(pathlib.Path(torch.__file__).parent)')"
+export LIBTORCH_ROOT=/path/to/libtorch
+export ODIN=/path/to/odin
+export FUTHARK=/path/to/futhark
+export PYTHON=/path/to/python-with-torch
 
-./scripts/test.sh
-ctest --test-dir build/cmake --output-on-failure
-FUTHARK_BACKEND=multicore ./scripts/test.sh
+perl tests/run.pl --backend all
 ```
 
-`./scripts/build.sh` builds the bridge, C smoke executable, generated Futhark
-library and Odin test binary in `build/`. Override tool paths with `ODIN`,
-`FUTHARK`, `CMAKE` and `CC` as needed. Reconfigure with a fresh CMake build
-directory when changing LibTorch to avoid cached paths.
+Pure-Odin native suite alone (no LibTorch, no Futhark):
 
-Each `scripts/test.sh` run builds the selected backend, runs the C smoke test and Odin
-suite, then checks 38 numerical cases against PyTorch. Both backends use the
-same output paths, so run them sequentially. CTest runs the C smoke test
-and an independent finite comparison test. Run `tests/contracts/run.sh all`
-after each build to check the original smoke comparator, C ABI and Odin
-controls. The original comparator still misses NaN mismatches. See the
-[development log](DEVELOPMENT_LOG.md) for results and toolchain details.
+```bash
+perl tests/run.pl --backend native
+```
+
+Individual scripts remain available: `./scripts/build.sh`, `./scripts/test.sh`,
+`FUTHARK_BACKEND=multicore ./scripts/test.sh`, `ctest --test-dir build/cmake --output-on-failure`,
+and `tests/contracts/run.sh all`. See [the development log](DEVELOPMENT_LOG.md)
+for verified results.
 
 ## Example
 

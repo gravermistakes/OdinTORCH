@@ -516,6 +516,13 @@ registry_live_counts :: proc() -> (tensors: int, storages: int) {
 	return tensors, storages
 }
 
+registry_shutdown :: proc() {
+	delete(g_registry.tensors)
+	delete(g_registry.storages)
+	g_registry.tensors = nil
+	g_registry.storages = nil
+}
+
 @(private = "file")
 _keep_math_import :: proc() {
 	_ = math.abs(-1.0)
