@@ -65,23 +65,68 @@ authority over mathematical correctness or OdinTORCH's internal architecture.
 14. Documentation must distinguish implemented, verified, experimental, and
     proposed capabilities.
 
-## Baseline state (main @ e492aa6, 2026-12-17)
+## Current verified state (2026-12-17)
 
 Tested environment: Linux x86-64, no GPU attached. Toolchain: LibTorch and
 PyTorch 2.7.1+cpu (C++11 ABI), Odin `dev-2026-12`, Futhark 0.30.1, CMake,
 GCC, Clang, Perl 5.36.
 
-Baseline verification before architectural convergence:
+The architectural convergence work merged from `main` (through Raccoon's
+`44e305b`) is implemented and verified in seven areas:
 
-- Numerical comparisons: 38/38 on both Futhark `c` and `multicore` backends.
-- CTest: 2/2 (`c_abi_smoke`, `c_finite_comparison`).
-- Contract suite (`tests/contracts/run.sh all`): 17/18 (`smoke_comparator`
-  fails on NaN comparison in `bridge/tests/smoke.c`).
-- Architectural convergence in progress on `raccoon/next-cpu-slice` to establish
-  Odin-owned tensor identity, generation-checked ownership, provider
-  interchangeability (including a pure Odin CPU reference provider),
-  Odin-owned reverse-mode differentiation, Perl-owned TAP verification, and
-  fixes for CI01–CI07.
+- **Unified differentiation:** Odin owns differentiation semantics for
+  `Native_CPU` and `LibTorch`; LibTorch creates tensors without autograd state
+  and implements only primitive operations beneath `core/provider.odin`.
+- **Public API parity:** every public metadata, creation, layout, math,
+  autograd and recoverable operation dispatches through the active provider's
+  core primitives. Extended backward operations, explicit seeds and gradient
+  lifecycle run on both providers.
+- **Semantic ownership:** shape, dtype, layout, broadcasting and device
+  semantics are validated and recorded in Odin before provider execution;
+  registered contract metadata and independently inspected actual provider
+  output (`Actual_Output_Metadata`) are both checked against Odin-owned
+  expectations. Provider metadata is verification input only.
+- **Native integer exactness:** Native_CPU has dtype-specific integer paths for
+  binary/unary arithmetic, matmul, reductions, comparisons and index_select,
+  preserving exact I64 values above 2^53 and two's-complement wrapping
+  overflow; no f64 round-trip on those paths.
+- **Registry stability:** chunked heap storage with chunk-pointer array, free
+  lists and generations keeps entry pointers stable across growth; small
+  initial capacities and `Tracking_Allocator` memory diagnostics are verified.
+- **Futhark containment:** all four kernels and all four tensor adapters run
+  in the independently spawned `odintorch_futhark_worker` executable with
+  bounded non-blocking IPC, monotonic deadlines, checked waitpid/kill/reap and
+  deterministic cleanup; no in-process fork. `try_*` returns contained errors
+  and normal wrappers panic with them.
+- **Verification integrity:** `tests/run.pl` uses independently specified
+  38-entry oracle and 30-entry native observation inventories and rejects
+  malformed, duplicate, missing or unexpected results. `Observations.pm`
+  lexically validates numeric tokens before conversion and owns exact
+  canonical-string integer comparison; `tests/adversarial/run.pl` covers
+  OT-001..OT-005, kernel dispatch, scalar promotion, shutdown cleanup and
+  worker transmission isolation.
+- **Provider abstraction:** storage capabilities (`Storage_Capabilities`) are
+  separate from computational kernel capabilities (`Kernel_Capabilities`), and
+  `Kernel_Provider_Ops` now executes raw-byte `Kernel_Request`s returning owned
+  `Kernel_Result`s through validated `core.kernel_dispatch`. Futhark executes
+  beneath this contract; the independent `providers/minimal_kernel` provider
+  demonstrates kernel-only F32 `Vector_Add` without storage. Generic Odin
+  `op_kernel_*` operations create outputs through tensor providers and attach
+  Odin-owned gradients.
+- **Integer scalar promotion:** `add_scalar_i64`/`sub_scalar_i64`/
+  `mul_scalar_i64` preserve tensor dtype with wrapping integer arithmetic
+  (I32 scalar truncation, exact I64) and floating scalar conversion for float
+  tensors; Native_CPU and LibTorch must match independently specified values.
+- **Documentation accuracy:** `README.md`, `ARCHITECTURE.md`, `DECISIONS.md`,
+  `ROADMAP.md`, `AGENTS.md` and `DEVELOPMENT_LOG.md` describe the implemented
+  behavior and verified results.
+
+Verified entry points:
+
+- `perl tests/run.pl --backend all` — full TAP suite, including comparator
+  self-tests, inventories, Futhark `c` and `multicore`, native provider,
+  differential equivalence and convergence regression subtest.
+- `perl tests/convergence/run.pl` — focused requirements 1–7 suite.
 
 ## Build and checks
 
@@ -98,10 +143,11 @@ FUTHARK_BACKEND=multicore ./scripts/test.sh
 tests/contracts/run.sh all
 ```
 
-Once the Perl verification suite is in place, the primary entry point is:
+The primary verification entry points are:
 
 ```bash
 perl tests/run.pl --backend all
+perl tests/convergence/run.pl
 ```
 
 ## Conventions and pitfalls
@@ -113,6 +159,18 @@ perl tests/run.pl --backend all
 - **Futhark 0.30.1 lifetime**: `futhark_context_new` marks `cfg->in_use = 1`;
   free the context before the config. Always call `futhark_context_sync` before
   reading outputs.
+- **Futhark containment**: do not reintroduce in-process `fork`; run kernels in
+  `build/bin/odintorch_futhark_worker` via `posix_spawn` with bounded deadline
+  (`OT_FUTHARK_TIMEOUT_MS`), checked `waitpid`, kill/reap on timeout and closed
+  pipes. Worker fault shims detect `OT_FUTHARK_WORKER_PROCESS=1`.
+- **Registry**: never replace chunked stable storage with a flat dynamic array
+  plus reserve; entry pointers must survive growth. `registry_shutdown` must
+  release remaining live tensors/graph references and orphan storages before
+  freeing chunks, and generation serials must survive reinitialization so
+  stale handles are rejected. Futhark worker execution must keep SIGPIPE
+  ignored and all worker pipe FDs close-on-exec.
+- **Observations**: never coerce tokens with `0 + $_` before lexical validation;
+  integer observations must compare as exact canonical decimal strings.
 - **Odin keywords**: `cast` is a keyword; do not use it as a variable name.
 - **Keep the log honest**: Record reproduced failures, failed experiments, and
   exact test counts in `DEVELOPMENT_LOG.md`.

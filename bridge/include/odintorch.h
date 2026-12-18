@@ -38,6 +38,20 @@ extern "C" {
 /* Opaque tensor wrapper around one torch::Tensor. */
 typedef struct ot_tensor ot_tensor;
 
+/* Verification-only metadata record. Providers report their actual output
+ * here so Odin can independently validate it against Odin-owned expectations.
+ * This record never supplies tensor metadata or semantics to the caller. */
+typedef struct ot_tensor_metadata {
+  int64_t rank;
+  int64_t shape[64];
+  int64_t strides[64];
+  int64_t storage_offset;
+  int64_t numel;
+  int64_t dtype;
+  int64_t device_kind;
+  int64_t device_index;
+} ot_tensor_metadata;
+
 enum ot_dtype {
   OT_DTYPE_F32 = 0,
   OT_DTYPE_F64 = 1,
@@ -101,6 +115,8 @@ int32_t ot_tensor_device_index(const ot_tensor *t);
 int32_t ot_tensor_requires_grad(const ot_tensor *t);
 int32_t ot_tensor_is_leaf(const ot_tensor *t);
 int32_t ot_tensor_is_contiguous(const ot_tensor *t);
+/* Fill actual metadata for independent provider-output verification. */
+bool ot_tensor_inspect_metadata(const ot_tensor *t, ot_tensor_metadata *out);
 
 /* item_* requires one element. copy_data writes contiguous row-major bytes
  * in the tensor dtype. Supply at least numel * element_size writable bytes. */
@@ -108,6 +124,9 @@ bool ot_tensor_item_f64(const ot_tensor *t, double *out);
 /* Truncate toward zero. Nonfinite and out-of-range inputs leave out unchanged. */
 bool ot_tensor_item_i64(const ot_tensor *t, int64_t *out);
 bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes);
+/* Zero all elements in place without recording autograd history. Primitive
+ * used by Odin-owned gradient lifecycle (Odin zero_grad). */
+bool ot_tensor_zero_data(ot_tensor *t);
 void ot_tensor_free(ot_tensor *t);
 
 /* Shape, layout and device operations. */
@@ -136,6 +155,9 @@ ot_tensor *ot_tensor_sub_scalar(const ot_tensor *a, double value);
 ot_tensor *ot_tensor_mul_scalar(const ot_tensor *a, double value);
 ot_tensor *ot_tensor_div_scalar(const ot_tensor *a, double value);
 ot_tensor *ot_tensor_pow_scalar(const ot_tensor *a, double exponent);
+ot_tensor *ot_tensor_add_scalar_i64(const ot_tensor *a, int64_t value);
+ot_tensor *ot_tensor_sub_scalar_i64(const ot_tensor *a, int64_t value);
+ot_tensor *ot_tensor_mul_scalar_i64(const ot_tensor *a, int64_t value);
 ot_tensor *ot_tensor_neg(const ot_tensor *a);
 ot_tensor *ot_tensor_abs(const ot_tensor *a);
 ot_tensor *ot_tensor_exp(const ot_tensor *a);

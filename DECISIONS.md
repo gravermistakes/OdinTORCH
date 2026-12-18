@@ -82,7 +82,7 @@ remain valid after producing an output.
 
 ## ADR-003: Thread-local errors and recoverable wrappers
 
-**Status:** Accepted. Extended with `try_*` wrappers on 2026-12-16.
+**Status:** Accepted. Extended with `try_*` wrappers on 2026-12-16 and Odin-owned provider errors on 2026-12-17.
 
 **Context.** LibTorch reports many failures via C++ exceptions. Odin callers
 need diagnostics that survive the return across the C ABI.
@@ -160,9 +160,11 @@ until destruction.
   and their runtime functions are small enough to bind by hand for now.
 
 **Consequences.** Both CPU backends use the same Odin interface for 1-D
-and 2-D F32 arrays. Crossing the tensor boundary incurs copies and breaks
-the LibTorch autograd connection. Rebuilding requires Futhark because
-generated sources stay outside version control.
+and 2-D F32 arrays. Crossing the tensor boundary incurs explicit copies, but
+tensor adapters participate in Odin-owned differentiation through core graph
+nodes on the input tensor's provider. Every supported Futhark path executes
+through disposable worker containment (ADR-012). Rebuilding requires Futhark
+because generated sources stay outside version control.
 
 **Failed experiment fixed during baseline.** Freeing the Futhark config right
 after `futhark_context_new` aborted:
@@ -311,7 +313,8 @@ fault injection, in addition to PyTorch oracle comparison.
 
 ## ADR-012: Subprocess containment for Futhark 0.30.1 unchecked allocations
 
-**Status:** Accepted 2026-12-17. Extends ADR-005.
+**Status:** Accepted 2026-12-17. Extends ADR-005. Strengthened by ADR-014
+(independently spawned worker, bounded deadlines, checked waitpid/cleanup).
 
 **Context.** Inspection of Futhark 0.30.1's generated C runtime
 (`build/generated/odintorch_kernels.c`) shows unchecked `malloc`/`calloc`/`realloc`
@@ -319,11 +322,188 @@ calls and `assert((*out = ...) != NULL)` in entry points. On allocation
 failure, the generated library aborts the process rather than returning a
 recoverable error (CI02).
 
-**Decision.** Isolate Futhark kernel execution behind a disposable worker
-subprocess containment boundary when fault-isolated or recoverable execution is
-required, so any native OOM abort or crash is caught via process exit status
-and reported as an explicit OdinTORCH error without crashing the caller.
+**Decision.** Isolate every supported Futhark kernel execution path —
+`vector_add`, `saxpy`, `row_sum_2d`, `matmul_2d`, and all ordinary tensor
+adapters — behind a disposable worker subprocess that creates its own Futhark
+context. Worker abort, signal, allocation failure, or short write is caught via
+process exit status and reported as an explicit OdinTORCH error beginning
+`Futhark: isolated worker`. Each path exposes a recoverable `try_*` wrapper;
+normal wrappers panic with the contained error. `try_vector_add_isolated`
+remains a compatibility alias, not the extent of containment.
 
 **Consequences.** Futhark's C and multicore backends remain usable without
-modifying generated C sources, and allocation-failure behavior is defined and
-testable.
+modifying generated C sources, allocation-failure behavior is defined for all
+supported paths, and OOM fault injection verifies every kernel and tensor
+adapter without crashing the caller process.
+
+## ADR-013: Unified provider contract and Odin-owned LibTorch differentiation
+
+**Status:** Accepted 2026-12-17. Extends ADR-010 and supersedes any direct
+public LibTorch metadata or autograd delegation in ADR-001/ADR-002.
+
+**Context.** Even after introducing `Native_CPU`, the public LibTorch path
+still delegated shape/rank/dtype/device queries, gradient-mode policy, and
+autograd lifecycle to LibTorch's C++ operations. That split semantics between
+providers and let LibTorch autograd own differentiation on that path.
+
+**Decision.** Define a common Odin-owned execution interface in
+`core/provider.odin` (`Exec_Request`, `Provider_Ops`, provider registry,
+contract validation) and route all public operations through semantic
+primitives in `core/ops.odin`. `core/native_provider.odin` registers the pure
+Odin provider and `torch/libtorch_provider.odin` registers a LibTorch provider
+that implements only primitive execution, byte copy and zero mutation beneath
+that contract. LibTorch tensors are created without autograd tracking; public
+metadata, validation, layout, broadcasting, device policy, forward graph
+construction, reverse-mode backward, seeds, and gradient lifecycle are owned
+by Odin in all cases. Additive ABI v1 `ot_tensor_zero_data` supports
+provider-neutral in-place gradient zeroing.
+
+**Alternatives considered.** Keep LibTorch autograd for tracked LibTorch
+tensors and special-case Odin graph nodes only for Futhark: rejected because it
+leaves two differentiation semantics and fails unified-provider parity.
+
+**Consequences.** LibTorch and Native_CPU share one public semantic and
+differentiation path and can be differentially verified. The public LibTorch
+path invokes no forbidden metadata or autograd ABI symbols; a regression shim
+(`tests/convergence/forbid_abi.c`) enforces this. New provider capabilities
+must be expressed as primitive operations plus Odin-owned semantics rather
+than provider policy calls.
+
+## ADR-014: Adversarial corrections OT-001..OT-005 and storage/kernel provider split
+
+**Status:** Accepted 2026-12-17. Extends ADR-005, ADR-010, ADR-012 and ADR-013.
+
+**Context.** Independent adversarial review of `875807b` found five defects:
+Native_CPU integer arithmetic passed through f64; the registry relied on a
+65,536-entry reserve instead of pointer stability under growth; provider
+contract validation compared metadata registered from the request against that
+same request instead of actual provider output; Futhark containment used
+in-process `fork` with unbounded pipe reads and an unchecked `waitpid`; and
+`Observations.pm` coerced tokens with `0 + $_` without lexical validation,
+losing exact large-integer comparisons. Futhark also shared one conflated
+capability type with tensor storage providers, forcing kernel-only providers
+to look like tensor frameworks.
+
+**Decision.**
+- **OT-001:** Native_CPU uses dtype-specific integer read/write/copy and
+  two's-complement wrapping paths for binary add/sub/mul, neg/abs, matmul,
+  sum_all, sum_dim, min/max/argmax comparisons and index_select. Integers are
+  never converted through f64 on these paths; i32 reductions promote to i64 and
+  i32 matmul remains i32. Failing probes compare boundary values, exact I64
+  values above 2^53 and overflow results against independently specified
+  expectations on both Native_CPU and LibTorch.
+- **OT-002:** Registry entries live in fixed-size heap-allocated chunks
+  referenced by a dynamic array of chunk pointers, with free lists and
+  generation increments for slot reuse. Growth adds chunks without moving
+  entries. `registry_configure_initial_capacities` supports deliberately small
+  chunk capacities before first use, `registry_memory_stats` reports chunk,
+  capacity, live-entry and allocated-byte counts, and `registry_shutdown`
+  releases chunks. A native probe verifies pointer stability across growth and
+  uses `core:mem.Tracking_Allocator` to verify zero bad frees and full memory
+  return.
+- **OT-003:** `Actual_Output_Metadata` plus `Provider_Ops.inspect_output`
+  independently verify actual provider output against Odin-owned expectations
+  after the registered metadata check. LibTorch implements the
+  verification-only ABI `ot_tensor_inspect_metadata` returning actual
+  `torch::Tensor` shape/strides/offset/numel/dtype/device; this record never
+  populates registry metadata or public semantics. The native inspector checks
+  backing storage byte counts and view bounds. `prim_contiguous` preserves a
+  nonzero offset for already-contiguous input, while clone and `to_dtype`
+  produce compact offset-zero contiguous output so actual backend layout
+  matches Odin-owned layout expectations.
+- **OT-004:** Futhark kernels execute in the independently spawned
+  `odintorch_futhark_worker` executable via `posix_spawn` (no in-process
+  `fork`), using a versioned framed binary protocol over bounded non-blocking
+  pipes with an `OT_FUTHARK_TIMEOUT_MS` monotonic deadline (default 10000 ms,
+  max 600000 ms). Timeout or protocol failure sends SIGKILL; every `waitpid`
+  result and EINTR/NOHANG path is checked, the worker is reaped and all pipe
+  descriptors are closed deterministically. Fault-injection shims target the
+  worker via `OT_FUTHARK_WORKER_PROCESS=1`; probes verify normal execution,
+  timeout containment, repeated cleanup and multithreaded execution without
+  fork deadlock.
+- **OT-005:** `Observations.pm` validates every numeric token lexically before
+  conversion: strict integer tokens with i32/i64 range checks for integer
+  RESULT dtypes, strict decimal/exponent/nan/inf tokens for floating dtypes,
+  and valid numeric tokens for OBS records. Integer RESULT values are kept as
+  canonical decimal strings; `Observations::compare_observations` owns exact
+  canonical-string integer comparison and rejects malformed observations with
+  no numeric-coercion warnings.
+- **Capability separation:** `Storage_Capabilities` (storage name/backend,
+  dtype support, byte copy, mutate-zero) and `Kernel_Capabilities` (provider
+  id, dtype support, elementwise/scalar/matmul/reduction/vector_add/saxpy/
+  row_sum, grad, failure isolation) are distinct contracts. `Provider_Ops`
+  exposes both; `Kernel_Provider_Ops` plus `register_kernel_provider` and
+  `kernel_provider_capabilities_for` form a separate kernel-only registry.
+  Futhark registers as kernel provider `"futhark"` with no storage callbacks;
+  future BLAS, LAPACK, ROCm and CUDA integrations can use the kernel registry
+  without implementing artificial tensor storage.
+
+**Consequences.** `tests/adversarial/run.pl` is invoked as the final subtest
+of `tests/run.pl` and can also run standalone. Registry growth no longer
+invalidates entry pointers; provider verification distinguishes metadata
+acceptance from actual output ownership; Futhark containment has bounded
+deadlines and deterministic cleanup; observation parsing and integer
+comparison are exact; and kernel-only providers have a first-class contract
+independently of tensor storage.
+
+## ADR-015: Kernel execution contract, worker edge hardening, integer scalar promotion and registry shutdown
+
+**Status:** Accepted 2026-12-17. Extends ADR-002, ADR-012, ADR-014.
+
+**Context.** ADR-014 separated kernel capabilities from tensor storage
+capabilities but `Kernel_Provider_Ops` still only registered capability
+metadata and exposed no execution entry point. Futhark adapters continued to
+copy data and record Futhark-specific result helpers outside a common dispatch
+contract. Futhark worker transmission did not explicitly ignore SIGPIPE and
+inherited pipe endpoints lacked close-on-exec, so a worker terminating during
+transmission or concurrent worker creation could terminate the parent or leak
+peer descriptors. Integer tensor/scalar arithmetic had no explicit exact
+integer scalar path, and `registry_shutdown` freed chunks while live tensors
+and graph references still held provider storages and owned allocations.
+
+**Decision.**
+- **Kernel execution contract:** `Kernel_Provider_Ops` carries `provider_id`,
+  capabilities and `execute`. `Kernel_Request` contains `Kernel_Op`
+  (`Vector_Add`, `Saxpy`, `Row_Sum`, `Matmul`), raw input byte slices and
+  dimensions, alpha, output shape/dtype/device. `Kernel_Result` contains
+  independently reported actual metadata and owned `data` bytes.
+  `kernel_dispatch` validates provider id, capability, request counts and
+  dimensions, invokes `execute`, validates result metadata and byte count
+  against the request, copies result bytes to an owned slice, and destroys the
+  result. `register_kernel_provider` rejects a null `execute`. Generic Odin
+  operations `core.op_kernel_vector_add`/`saxpy`/`row_sum`/`matmul` dispatch
+  through this contract, create output tensors through the input storage
+  provider, and attach Odin-owned gradient nodes. A minimal independent
+  provider in `providers/minimal_kernel` registers `minimal_vector_add` with
+  only F32 `Vector_Add` and no storage callbacks. Futhark implements
+  `futhark_execute_kernel` and its slice and tensor adapters execute beneath
+  the common dispatch contract.
+- **Worker transmission and descriptor isolation:** `isolated_execute`
+  establishes SIGPIPE ignore before worker communication. All four request and
+  response pipe endpoints receive `FD_CLOEXEC` immediately after creation.
+  Failing probes verify parent survival when the worker dies mid-transmission,
+  contained errors, and that concurrent workers observe no peer descriptors.
+- **Explicit integer scalar semantics:** public `add_scalar_i64`,
+  `sub_scalar_i64` and `mul_scalar_i64` preserve integer tensor dtype, cast
+  the scalar to I32 when needed, and use wrapping add/sub/mul; floating
+  tensors preserve their dtype with the scalar converted to that floating
+  dtype. Floating scalar operations on integer tensors still promote to F32.
+  Native_CPU uses exact integer paths; the LibTorch bridge explicitly casts
+  the scalar to the tensor dtype before ATen arithmetic. Precision and provider
+  parity are checked against independently written expected observations.
+- **Registry shutdown cleanup and stale handles:** `registry_shutdown`
+  repeatedly releases all remaining live tensors (consuming graph-held
+  references and unlinking nodes), then releases remaining orphan storages
+  with their native/owned resources, and finally frees chunks and free lists.
+  Monotonic registry generation serials survive shutdown and
+  reinitialization, so stale tensor and storage handles are rejected even
+  when slot indices are reused. Tracking-allocator probes verify memory return
+  and stale-handle behavior.
+
+**Consequences.** Kernel providers now execute real computation through one
+validated contract rather than only advertising capabilities. Futhark remains
+kernel-only while executing beneath that contract. Worker failures during
+transmission and concurrent spawns are contained and isolated. Integer scalar
+precision is explicit and identical across Native_CPU and LibTorch. Registry
+shutdown is deterministic and stale handles cannot alias new entries.
+`tests/adversarial/run.pl` covers these behaviors as nine subtests.

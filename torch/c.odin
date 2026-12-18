@@ -5,6 +5,17 @@ import "core:c"
 // Opaque C handle. Its layout is defined by the C++ bridge, never by Odin.
 OT_Tensor :: struct {}
 
+OT_Tensor_Metadata :: struct {
+	rank:          i64,
+	shape:         [64]i64,
+	strides:       [64]i64,
+	storage_offset: i64,
+	numel:         i64,
+	dtype:         i64,
+	device_kind:   i64,
+	device_index:  i64,
+}
+
 foreign import odintorch "system:odintorch"
 
 @(default_calling_convention = "c")
@@ -36,10 +47,12 @@ foreign odintorch {
 	ot_tensor_requires_grad :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_is_leaf :: proc(t: ^OT_Tensor) -> i32 ---
 	ot_tensor_is_contiguous :: proc(t: ^OT_Tensor) -> i32 ---
+	ot_tensor_inspect_metadata :: proc(t: ^OT_Tensor, out: ^OT_Tensor_Metadata) -> bool ---
 
 	ot_tensor_item_f64 :: proc(t: ^OT_Tensor, out: ^f64) -> bool ---
 	ot_tensor_item_i64 :: proc(t: ^OT_Tensor, out: ^i64) -> bool ---
 	ot_tensor_copy_data :: proc(t: ^OT_Tensor, out: rawptr, out_bytes: c.size_t) -> bool ---
+	ot_tensor_zero_data :: proc(t: ^OT_Tensor) -> bool ---
 	ot_tensor_free :: proc(t: ^OT_Tensor) ---
 
 	ot_tensor_clone :: proc(t: ^OT_Tensor) -> ^OT_Tensor ---
@@ -62,6 +75,9 @@ foreign odintorch {
 	ot_tensor_mul_scalar :: proc(a: ^OT_Tensor, value: f64) -> ^OT_Tensor ---
 	ot_tensor_div_scalar :: proc(a: ^OT_Tensor, value: f64) -> ^OT_Tensor ---
 	ot_tensor_pow_scalar :: proc(a: ^OT_Tensor, exponent: f64) -> ^OT_Tensor ---
+	ot_tensor_add_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
+	ot_tensor_sub_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
+	ot_tensor_mul_scalar_i64 :: proc(a: ^OT_Tensor, value: i64) -> ^OT_Tensor ---
 	ot_tensor_neg :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_abs :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---
 	ot_tensor_exp :: proc(a: ^OT_Tensor) -> ^OT_Tensor ---

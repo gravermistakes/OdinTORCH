@@ -253,6 +253,22 @@ ot_tensor *tensor_from_typed_data(const T *data, const int64_t *shape,
     set_error("unknown C++ exception");                                        \
   }
 
+torch::Scalar integer_scalar_for(const torch::Tensor &t, int64_t value) {
+  switch (t.scalar_type()) {
+  case torch::kInt32:
+    return torch::Scalar(static_cast<int32_t>(value));
+  case torch::kInt64:
+    return torch::Scalar(value);
+  case torch::kFloat32:
+    return torch::Scalar(static_cast<float>(value));
+  case torch::kFloat64:
+    return torch::Scalar(static_cast<double>(value));
+  default:
+    throw std::invalid_argument(
+        "integer scalar operation requires F32, F64, I64 or I32 tensor");
+  }
+}
+
 } // namespace
 
 extern "C" {
@@ -460,6 +476,33 @@ int32_t ot_tensor_is_contiguous(const ot_tensor *t) {
   OT_END(-1)
 }
 
+bool ot_tensor_inspect_metadata(const ot_tensor *t, ot_tensor_metadata *out) {
+  OT_BEGIN
+  if (out == nullptr) {
+    throw std::invalid_argument("metadata output pointer is null");
+  }
+  const auto &value = value_of(t);
+  const int64_t rank = value.dim();
+  if (rank < 0 || rank > 64) {
+    throw std::out_of_range("tensor rank exceeds metadata limit of 64");
+  }
+  std::memset(out, 0, sizeof(*out));
+  out->rank = rank;
+  for (int64_t i = 0; i < rank; ++i) {
+    out->shape[i] = value.size(i);
+    out->strides[i] = value.stride(i);
+  }
+  out->storage_offset = value.storage_offset();
+  out->numel = value.numel();
+  out->dtype = dtype_id(value.scalar_type());
+  out->device_kind = device_kind_id(value.device().type());
+  out->device_index = value.device().has_index()
+                          ? static_cast<int64_t>(value.device().index())
+                          : 0;
+  return true;
+  OT_END(false)
+}
+
 bool ot_tensor_item_f64(const ot_tensor *t, double *out) {
   OT_BEGIN
   if (out == nullptr) {
@@ -555,6 +598,15 @@ bool ot_tensor_copy_data(const ot_tensor *t, void *out, size_t out_bytes) {
   OT_END(false)
 }
 
+bool ot_tensor_zero_data(ot_tensor *t) {
+  OT_BEGIN
+  auto &value = mutable_value_of(t);
+  torch::NoGradGuard no_grad;
+  value.zero_();
+  return true;
+  OT_END(false)
+}
+
 void ot_tensor_free(ot_tensor *t) {
   try {
     delete t;
@@ -563,7 +615,8 @@ void ot_tensor_free(ot_tensor *t) {
 
 ot_tensor *ot_tensor_clone(const ot_tensor *t) {
   OT_BEGIN
-  return wrap(value_of(t).clone());
+  // Odin-owned clone semantics: compact contiguous storage at offset zero.
+  return wrap(value_of(t).contiguous().clone());
   OT_END(nullptr)
 }
 
@@ -598,7 +651,8 @@ ot_tensor *ot_tensor_contiguous(const ot_tensor *t) {
 
 ot_tensor *ot_tensor_to_dtype(const ot_tensor *t, int32_t dtype) {
   OT_BEGIN
-  return wrap(value_of(t).to(parse_dtype(dtype)));
+  // Odin-owned dtype conversion semantics: compact contiguous offset-zero output.
+  return wrap(value_of(t).contiguous().clone().to(parse_dtype(dtype)));
   OT_END(nullptr)
 }
 
@@ -684,6 +738,27 @@ ot_tensor *ot_tensor_div_scalar(const ot_tensor *a, double value) {
 ot_tensor *ot_tensor_pow_scalar(const ot_tensor *a, double exponent) {
   OT_BEGIN
   return wrap(value_of(a).pow(torch::Scalar(exponent)));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_add_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t + integer_scalar_for(t, value));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_sub_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t - integer_scalar_for(t, value));
+  OT_END(nullptr)
+}
+
+ot_tensor *ot_tensor_mul_scalar_i64(const ot_tensor *a, int64_t value) {
+  OT_BEGIN
+  const auto &t = value_of(a);
+  return wrap(t * integer_scalar_for(t, value));
   OT_END(nullptr)
 }
 

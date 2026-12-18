@@ -71,8 +71,9 @@ emit_result :: proc(name: string, tid: core.Tensor_Id) {
 }
 
 main :: proc() {
-	caps := core.native_capabilities()
-	check(caps.kind == .Native_CPU && caps.supports_f64 && caps.supports_grad, "native capabilities")
+	storage_caps := core.native_storage_capabilities()
+	kernel_caps := core.native_kernel_capabilities()
+	check(storage_caps.backend == .Native_CPU && storage_caps.supports_f64 && kernel_caps.supports_grad, "native capabilities")
 
 	// 1. Numerical expressions
 	a := must_id(core.native_from_f32([]f32{1, 2, 3, 4, 5, 6}, []i64{2, 3}))
